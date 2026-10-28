@@ -69,6 +69,7 @@ def test_go_broker_uses_frozen_route_and_stops_at_physical_send_limit(tmp_path):
             gate.confirm(headers["X-Call-Id"], StreamDone("stop", metrics=ModelMetrics(100, 10)))
             with pytest.raises(AttemptBudgetError, match="physical call budget"):
                 await broker.dispatch("/model", body)
+            assert broker.stop_reason == "budget-exhausted"
             assert gate.handoffs == 1
             assert budget.calls[0]["state"] == "complete"
             assert seen == [(MODEL["base_url"] + "/chat/completions", "frozen-session", "Bearer parent-only-key")]
@@ -78,6 +79,50 @@ def test_go_broker_uses_frozen_route_and_stops_at_physical_send_limit(tmp_path):
             assert all("parent-only-key" not in p.read_text() for p in (tmp_path / "model-trace").iterdir())
         finally:
             await broker.close()
+    asyncio.run(run())
+
+
+def test_broker_distinguishes_local_refusal_from_transport_failure(tmp_path):
+    async def run():
+        gate = _gate(tmp_path / "amount", httpx.MockTransport(lambda r: lifecycle._sse([])))
+        gate.budget.limit_cent = 0
+        broker = Broker(gate=gate, check=lambda: None, deadline=time.monotonic() + 10)
+        try:
+            with pytest.raises(AttemptBudgetError, match="remaining allowance"):
+                await broker.dispatch("/model", _body())
+            assert broker.stop_reason == "budget-exhausted"
+            assert gate.handoffs == 0
+        finally:
+            await broker.close()
+            gate.budget.release()
+
+        gate = _gate(tmp_path / "refused", httpx.MockTransport(lambda r: lifecycle._sse([])))
+        broker = Broker(gate=gate, check=lambda: None, deadline=time.monotonic() + 10)
+        try:
+            with pytest.raises(AttemptBudgetError, match="request identity"):
+                await broker.dispatch("/model", b"{}")
+            assert broker.stop_reason == "model-request-refused"
+            assert gate.handoffs == 0
+        finally:
+            await broker.close()
+            gate.budget.release()
+
+        def fail(request):
+            raise httpx.ConnectError("offline fixture", request=request)
+
+        gate = _gate(tmp_path / "transport", httpx.MockTransport(fail))
+        broker = Broker(gate=gate, check=lambda: None, deadline=time.monotonic() + 10)
+        try:
+            with pytest.raises(httpx.ConnectError):
+                await broker.dispatch("/model", _body())
+            assert broker.stop_reason == "model-transport-failed"
+            assert gate.handoffs == 1
+        finally:
+            await broker.close()
+            gate.budget.release()
+
+    for name in ("amount", "refused", "transport"):
+        (tmp_path / name).mkdir()
     asyncio.run(run())
 
 
@@ -256,8 +301,35 @@ def test_response_trace_write_failure_closes_response_and_seals_pending_call(tmp
         try:
             with pytest.raises(OSError, match="trace disk failure"):
                 await broker.dispatch("/model", _body())
+            assert broker.stop_reason == "model-request-failed"
             assert gate.handoffs == 1
             assert next(iter(gate.observations.values())).closed
+            assert gate.budget.sealed_reason
+            assert gate.budget.totals()["pending_cent"] > 0
+        finally:
+            await broker.close()
+            gate.budget.release()
+    asyncio.run(run())
+
+
+def test_response_wire_limit_stops_after_send_and_preserves_pending(tmp_path):
+    from tests.support.swebench_live import WIRE_LIMIT
+
+    class OversizedStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"x" * (WIRE_LIMIT + 1)
+
+    async def run():
+        gate = _gate(tmp_path, httpx.MockTransport(
+            lambda request: httpx.Response(200, stream=OversizedStream())))
+        broker = Broker(gate=gate, check=lambda: None, deadline=time.monotonic() + 10)
+        try:
+            with pytest.raises(AttemptBudgetError, match="wire cap"):
+                await broker.dispatch("/model", _body())
+            assert broker.stop_reason == "model-response-limit-exceeded"
+            assert gate.handoffs == 1
+            assert next(iter(gate.observations.values())).closed
+            assert gate.network_sealed_reason == "model-response-limit-exceeded"
             assert gate.budget.sealed_reason
             assert gate.budget.totals()["pending_cent"] > 0
         finally:

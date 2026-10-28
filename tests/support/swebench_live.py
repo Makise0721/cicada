@@ -158,6 +158,7 @@ class Broker:
                 async for chunk in response.aiter_raw():
                     content.extend(chunk)
                     if len(content) > WIRE_LIMIT:
+                        self.stop("model-response-limit-exceeded")
                         raise AttemptBudgetError("response exceeds frozen wire cap")
                 if trace is not None:
                     trace.with_suffix(".response.sse").write_bytes(content)
@@ -169,7 +170,18 @@ class Broker:
             except BaseException as exc:
                 self.record("model-failed", detail=type(exc).__name__ + ": " + str(exc)[:200],
                             gate_sealed=self.gate.network_sealed_reason)
-                self.stop("model-transport-failed")
+                if isinstance(exc, AttemptBudgetError):
+                    if (self.gate.network_sealed_reason == "attempt-budget-refused"
+                            and self.gate.budget.sealed_reason in (
+                                "physical-call-limit", "call limit reached", "amount limit reached")):
+                        reason = "budget-exhausted"
+                    else:
+                        reason = "model-request-refused"
+                elif isinstance(exc, httpx.TransportError):
+                    reason = "model-transport-failed"
+                else:
+                    reason = "model-request-failed"
+                self.stop(reason)
                 raise
             finally:
                 if response is not None:
