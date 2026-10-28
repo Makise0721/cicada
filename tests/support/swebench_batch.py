@@ -20,6 +20,7 @@ import httpx
 
 from tests.e2e import preview_runner as preview
 from tests.support import swebench_bridge as bridge
+from tests.support import swebench_comparison as comparison
 from tests.support import swebench_isolation as isolation
 from tests.support import swebench_lifecycle as lifecycle
 from tests.support.swebench_budget import AttemptBudgetError, _fsync_json
@@ -45,7 +46,7 @@ REPO_TESTS_SCRIPT = "repo-tests.ps1"
 REPO_TESTS_TEMPLATE = Path(__file__).with_name("repo_tests.ps1")
 # 授权 scope 是一次运行停止策略的声明; 门禁按白名单比对, 新增策略须显式登记。
 ALLOWED_SCOPES = ("two-tasks-once-stop-on-first-failure",
-                  "three-tasks-three-repeats-single-task-packages")
+                  "three-tasks-three-repeats-single-task-packages", comparison.POLICY)
 REPO_TEST_MAX_CALLS = 20
 REPO_TEST_TIMEOUT_S = 120
 REPO_TEST_OUTPUT_CHARS = 8000
@@ -173,6 +174,7 @@ def classify_go(body_bytes):
 def runtime_identity():
     return {**lifecycle.runtime_identity(),
             "tests/support/swebench_batch.py": lifecycle.source_sha256(Path(__file__)),
+            "tests/support/swebench_comparison.py": lifecycle.source_sha256(Path(comparison.__file__)),
             "uv.lock": sha256_file(PROJECT / "uv.lock"),
             "pyproject.toml": lifecycle.source_sha256(PROJECT / "pyproject.toml")}
 
@@ -220,8 +222,13 @@ def compose_batch_prompt(workspace, command, profile=None, repo_tests=None):
 
 
 def prepare(calibration_root: Path, package: Path, check_feedback="counts-only", prompt_template=None,
-            only_task=None, repo_tests=None):
+            only_task=None, repo_tests=None, comparison_variant=None):
     profile = None if prompt_template is None else prompt_profile(prompt_template.read_text(encoding="utf-8"))
+    if comparison_variant is not None and (
+            comparison_variant not in ("baseline", "candidate") or only_task != "qutebrowser"
+            or check_feedback != "required-tests-v2" or repo_tests != REPO_TESTS_POLICY
+            or (comparison_variant == "baseline") != (profile is None)):
+        raise ValueError("invalid prompt comparison profile")
     package.mkdir(parents=True, exist_ok=False)
     selection = load_json(calibration_root / "selection.json")
     tasks = []
@@ -259,10 +266,12 @@ def prepare(calibration_root: Path, package: Path, check_feedback="counts-only",
                 "billing": "unknown; no monetary ceiling asserted", "source_runtime": runtime_identity()}
     if profile is not None:
         manifest["system_prompt"] = profile
+    if comparison_variant is not None:
+        manifest["request_comparison"] = {"policy": comparison.POLICY, "variant": comparison_variant}
     write_json(package / "manifest.json", manifest)
     write_json(package / "lock.json", {"manifest_sha256": sha256_file(package / "manifest.json")})
     write_json(package / "authorization-proposal.json", {
-        "authorized": False, "scope": "two-tasks-once-stop-on-first-failure",
+        "authorized": False, "scope": comparison.POLICY if comparison_variant else "two-tasks-once-stop-on-first-failure",
         "manifest_sha256": sha256_file(package / "manifest.json"), "limits": LIMITS,
         "model": MODEL, "check_feedback": check_feedback, "cost_cny": None,
         "offline_admission": "pending", "review": "pending"})
@@ -294,13 +303,22 @@ def verify(package: Path):
         profile = manifest["system_prompt"]
         if prompt_profile(profile["template"]) != profile:
             raise ValueError("frozen prompt template identity mismatch")
+    comparison_profile = manifest.get("request_comparison")
+    if comparison_profile is not None and (
+            comparison_profile not in ({"policy": comparison.POLICY, "variant": "baseline"},
+                                       {"policy": comparison.POLICY, "variant": "candidate"})
+            or task_pairs != [("qutebrowser", SOURCE_ROOTS["qutebrowser"])]
+            or manifest["check_feedback"] != "required-tests-v2"
+            or repo is None
+            or (comparison_profile["variant"] == "baseline") != ("system_prompt" not in manifest)):
+        raise ValueError("frozen request comparison profile mismatch")
     for name, digest in manifest["input_hashes"].items():
         if sha256_file(Path(name)) != digest:
             raise ValueError("frozen task input changed")
     return manifest
 
 
-def live_admission(package, run_root, authorization, admission, review):
+def live_admission(package, run_root, authorization, admission, review, request_audit=None):
     manifest = verify(package)
     if None in (authorization, admission, review):
         raise ValueError("live requires explicit authorization, offline admission and review")
@@ -308,12 +326,41 @@ def live_admission(package, run_root, authorization, admission, review):
     binding = {"manifest_sha256": sha256_file(package / "manifest.json"),
                "run_root": str(run_root), "admission_sha256": sha256_file(admission),
                "review_sha256": sha256_file(review)}
+    comparison_profile = manifest.get("request_comparison")
+    if comparison_profile:
+        if request_audit is None:
+            raise ValueError("prompt comparison requires request audit")
+        binding["request_audit_sha256"] = sha256_file(request_audit)
+        pair = comparison.verify_pair_audit(Path(request_audit))
+        group = pair["groups"][comparison_profile["variant"]]
+        if (group["manifest_sha256"] != binding["manifest_sha256"]
+                or group["summary_sha256"] != binding["admission_sha256"]
+                or reviewed.get("request_audit_sha256") != binding["request_audit_sha256"]
+                or auth.get("scope") != comparison.POLICY):
+            raise ValueError("comparison audit does not bind this package, admission and review")
+    elif auth.get("scope") == comparison.POLICY:
+        raise ValueError("comparison scope requires a comparison package")
     if (auth.get("authorized") is not True or auth.get("binding") != binding
             or auth.get("scope") not in ALLOWED_SCOPES
             or offline.get("status") != "offline-passed" or offline.get("manifest_sha256") != binding["manifest_sha256"]
             or reviewed.get("status") != "passed" or reviewed.get("manifest_sha256") != binding["manifest_sha256"]):
         raise ValueError("authorization or offline evidence does not bind this execution")
     return manifest
+
+
+def batch_task_message(config):
+    """The user message sent to the offline or live child for this task."""
+    extra = config.get("allowed_extra_paths") or ()
+    extra_note = f"此外还可修改这些配置数据文件：{'、'.join(extra)}。" if extra else ""
+    if (config.get("repo_tests") or {}).get("policy") == REPO_TESTS_POLICY:
+        host_note = ("宿主为 Windows/PowerShell，不在宿主运行或导入工作区代码；"
+                     "需要运行仓库既有测试时用 repo-tests.ps1（固定 Linux 容器，用法见系统提示）；")
+    else:
+        host_note = "宿主为 Windows/PowerShell，不在宿主运行或导入工作区代码；"
+    return config["instruction"] + (
+        f"\n/app 是当前 Windows 工作区。自行读取并定位，只修改 {config['source_root']} 下的 Python 源码，"
+        "允许新增 Python 文件；不得修改测试、依赖或项目指令。禁止联网、查找参考答案、提交。" + extra_note +
+        host_note + "先用 check-1 观察初始失败，修改后再次 check-1，检查在固定 Linux 容器执行。")
 
 
 async def child(config_path):
@@ -348,17 +395,7 @@ async def child(config_path):
     log = lifecycle._EventLog()
     session.subscribe(log)
     diagnostics = {"watch": {}, "streams": []}
-    extra = config.get("allowed_extra_paths") or ()
-    extra_note = f"此外还可修改这些配置数据文件：{'、'.join(extra)}。" if extra else ""
-    if (config.get("repo_tests") or {}).get("policy") == REPO_TESTS_POLICY:
-        host_note = ("宿主为 Windows/PowerShell，不在宿主运行或导入工作区代码；"
-                     "需要运行仓库既有测试时用 repo-tests.ps1（固定 Linux 容器，用法见系统提示）；")
-    else:
-        host_note = "宿主为 Windows/PowerShell，不在宿主运行或导入工作区代码；"
-    text = config["instruction"] + (
-        f"\n/app 是当前 Windows 工作区。自行读取并定位，只修改 {config['source_root']} 下的 Python 源码，"
-        "允许新增 Python 文件；不得修改测试、依赖或项目指令。禁止联网、查找参考答案、提交。" + extra_note +
-        host_note + "先用 check-1 观察初始失败，修改后再次 check-1，检查在固定 Linux 容器执行。")
+    text = batch_task_message(config)
     facts = {}
     try:
         with patch.object(GoModel, "stream", lifecycle.observe_model_stream(GoModel.stream, remote, diagnostics)):
@@ -630,12 +667,12 @@ def seal_calibration(root, keys):
     return records
 
 
-async def run(package, run_root, *, live=False, authorization=None, admission=None, review=None):
+async def run(package, run_root, *, live=False, authorization=None, admission=None, review=None, request_audit=None):
     manifest = verify(package)
     admit = None
     credential = None
     if live:
-        admit = lambda: live_admission(package, run_root, authorization, admission, review)
+        admit = lambda: live_admission(package, run_root, authorization, admission, review, request_audit)
         admit()  # Must precede credential lookup and any real transport construction.
         credential = os.environ.get("CICADA_SWEBENCH_GO_KEY")
         if not credential:
@@ -716,11 +753,13 @@ def main():
                       help="Expose a containerized runner for the repository's existing tests")
     prep.add_argument("--prompt-template", type=Path,
                       help="Freeze an experimental replacement for the built-in base prompt")
+    prep.add_argument("--comparison-variant", choices=("baseline", "candidate"),
+                      help="Bind this qutebrowser package to a prompt comparison")
     launch = sub.add_parser("run")
     launch.add_argument("--package", type=Path, required=True)
     launch.add_argument("--run-root", type=Path, required=True)
     launch.add_argument("--live", action="store_true")
-    for name in ("authorization", "admission", "review"):
+    for name in ("authorization", "admission", "review", "request-audit"):
         launch.add_argument("--" + name, type=Path)
     worker = sub.add_parser("child")
     worker.add_argument("--config", type=Path, required=True)
@@ -756,11 +795,13 @@ def main():
     try:
         if args.action == "prepare":
             prepare(args.calibration_root.resolve(), args.package.resolve(), args.check_feedback,
-                    args.prompt_template, only_task=args.only_task, repo_tests=args.repo_tests)
+                    args.prompt_template, only_task=args.only_task, repo_tests=args.repo_tests,
+                    comparison_variant=args.comparison_variant)
             print(json.dumps({"status": "prepared", "model_requests": 0}))
         else:
             result = asyncio.run(run(args.package.resolve(), args.run_root.resolve(), live=args.live,
-                authorization=args.authorization, admission=args.admission, review=args.review))
+                authorization=args.authorization, admission=args.admission, review=args.review,
+                request_audit=args.request_audit))
             print(json.dumps({"status": result["status"], "model_requests": result["model_requests"]}))
             return 0 if result["status"].endswith("passed") else 1
     except (OSError, ValueError, AttemptBudgetError, bridge.BridgeError, isolation.IsolationError) as exc:
