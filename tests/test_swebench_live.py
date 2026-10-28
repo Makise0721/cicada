@@ -43,6 +43,41 @@ def test_experimental_prompt_replaces_only_base_and_updates_identity(tmp_path):
             prompt_profile(invalid)
 
 
+def test_evaluation_scope_is_frozen_even_if_manifest_lock_is_recomputed(tmp_path, monkeypatch):
+    from tests.support import swebench_batch as batch
+    from tests.support.swebench_tasks import sha256_file, write_json
+
+    monkeypatch.setattr(batch, "runtime_identity", lambda: {})
+    manifest = {"model": batch.MODEL, "limits": batch.LIMITS,
+                "tasks": [{"key": "qutebrowser", "source_root": "qutebrowser/"}],
+                "check_feedback": "required-tests-v2", "trace_policy": "private-request-sse-v1",
+                "source_runtime": {}, "input_hashes": {},
+                "evaluation_scope": dict(batch.EVALUATION_SCOPE)}
+
+    def freeze():
+        write_json(tmp_path / "manifest.json", manifest)
+        write_json(tmp_path / "lock.json", {"manifest_sha256": sha256_file(tmp_path / "manifest.json")})
+
+    freeze()
+    assert batch.verify(tmp_path)["evaluation_scope"] == batch.EVALUATION_SCOPE
+    manifest["evaluation_scope"]["selected_file_execution"] = "passed"
+    freeze()
+    with pytest.raises(ValueError, match="execution profile"):
+        batch.verify(tmp_path)
+
+
+def test_only_latest_check_can_establish_current_passing_score():
+    from tests.support.swebench_batch import current_check_passes
+
+    snapshot = {"content_sha256": "one"}
+    passed = {"result": "passed", "snapshot": snapshot}
+    failed = {"result": "failed", "snapshot": snapshot}
+    assert current_check_passes([passed], snapshot)
+    assert not current_check_passes([passed, failed], snapshot)
+    assert not current_check_passes([passed], {"content_sha256": "changed"})
+    assert not current_check_passes([], snapshot)
+
+
 def test_go_broker_uses_frozen_route_and_stops_at_physical_send_limit(tmp_path):
     from cicada.core.ports import ModelMetrics, StreamDone
     from tests.support.swebench_batch import CallBudget, MODEL, classify_go
@@ -177,6 +212,7 @@ def test_check_feedback_is_opt_in_bounded_and_keeps_private_results_parent_side(
     summary = {"result": "failed", "required_passed": 3, "required_total": 10,
                "patch_empty": False, "grade_id": "2", "cleanup": "confirmed",
                "not_passed_tests": names, "raw_logs": "PRIVATE_ASSERTION_AND_SOURCE",
+               "suite_execution": {"status": "unverified", "selected_files": ["PRIVATE_TEST"]},
                "snapshot": {"private": "PRIVATE_SNAPSHOT"}}
 
     async def run():

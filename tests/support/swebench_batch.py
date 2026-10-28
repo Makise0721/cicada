@@ -49,6 +49,13 @@ ALLOWED_SCOPES = ("two-tasks-once-stop-on-first-failure",
 REPO_TEST_MAX_CALLS = 20
 REPO_TEST_TIMEOUT_S = 120
 REPO_TEST_OUTPUT_CHARS = 8000
+# Official test.sh does not persist run_script.sh's exit status. A passing
+# required-test score therefore cannot prove that selected files completed.
+EVALUATION_SCOPE = {
+    "policy": "required-score-separate-selected-files-v1",
+    "required_score": "official-verifier-f2p-p2p",
+    "selected_file_execution": "unverified-runner-exit-not-recorded",
+}
 # 每题官方 run_script.sh 的选测命令形状; 旁路容器不挂 /tests, 命令必须自包含。
 REPO_TEST_COMMANDS = {
     "ansible": ("PYTHONPATH=/app/lib:/app/test/lib python -m pytest {paths} "
@@ -243,6 +250,7 @@ def prepare(calibration_root: Path, package: Path, check_feedback="counts-only",
         repo_profile = repo_tests_profile([task["key"] for task in tasks])
         hashes[str(REPO_TESTS_TEMPLATE)] = sha256_file(REPO_TESTS_TEMPLATE)
     manifest = {"schema_version": 1, "model": MODEL, "limits": LIMITS, "tasks": tasks,
+                "evaluation_scope": EVALUATION_SCOPE,
                 "check_feedback": check_feedback, "trace_policy": "private-request-sse-v1",
                 "repo_tests": repo_profile,
                 "calibration_root": str(calibration_root), "input_hashes": hashes,
@@ -266,6 +274,7 @@ def verify(package: Path):
         raise ValueError("manifest changed after freeze")
     task_pairs = [(t["key"], t["source_root"]) for t in manifest["tasks"]]
     if (manifest["model"] != MODEL or manifest["limits"] != LIMITS
+            or manifest.get("evaluation_scope") != EVALUATION_SCOPE
             or manifest.get("check_feedback") not in ("counts-only", "required-tests-v1", "required-tests-v2")
             or manifest.get("trace_policy") != "private-request-sse-v1"
             # 包可以是两题全量, 也可以是单题尝试包; 必须是有序无重复的子集。
@@ -387,6 +396,11 @@ def export(workspace, task, temp):
     return bridge.export_patch(workspace, task["base_commit"], allowed, temp, git)
 
 
+def current_check_passes(grades, final_snapshot):
+    """Only the latest required check can establish a current passing receipt."""
+    return bool(grades) and grades[-1]["result"] == "passed" and grades[-1]["snapshot"] == final_snapshot
+
+
 async def run_task(manifest, task, root, *, offline, credential, admission, max_calls, batch_deadline):
     calibration = Path(manifest["calibration_root"])
     private, child_root = root / "private", root / "child"
@@ -448,7 +462,13 @@ async def run_task(manifest, task, root, *, offline, credential, admission, max_
             deadline_monotonic=deadline, request_classifier=classify_go)
         docker = bridge.DockerCLI([])
         supervisor = bridge.ContainerSupervisor(private, docker)
-        f2p, p2p = bridge.parse_required_tests((calibration / "private" / task["key"] / "tests/config.json").read_bytes())
+        verifier_config = (calibration / "private" / task["key"] / "tests/config.json").read_bytes()
+        f2p, p2p = bridge.parse_required_tests(verifier_config)
+        selected_files = json.loads(verifier_config).get("selected_test_files_to_run", [])
+        if isinstance(selected_files, str):
+            selected_files = json.loads(selected_files)
+        suite_execution = {"status": "unverified", "reason": "runner-exit-not-recorded",
+                           "selected_files": selected_files}
         grades = []
 
         def check():
@@ -473,9 +493,11 @@ async def run_task(manifest, task, root, *, offline, credential, admission, max_
                        "cleanup": result.cleanup, "elapsed_s": time.monotonic() - check_started,
                        "not_passed_tests": result.missing_required,
                        "failure_excerpt": result.failure_excerpt,
+                       "suite_execution": suite_execution,
                        "snapshot": exported.source_manifest}
             grades.append(summary)
-            write_json(private / f"grade-{len(grades)}.json", result.to_json())
+            write_json(private / f"grade-{len(grades)}.json",
+                       {**result.to_json(), "suite_execution": suite_execution})
             return code, summary
 
         repo_profile = manifest.get("repo_tests")
@@ -551,7 +573,7 @@ async def run_task(manifest, task, root, *, offline, credential, admission, max_
     try:
         facts["child"] = await _supervise_child(config, child_root / "config.json", broker, deadline)
         final = export(workspace, task, private)
-        current_pass = any(g["result"] == "passed" and g["snapshot"] == final.source_manifest for g in grades)
+        current_pass = current_check_passes(grades, final.source_manifest)
         complete = all(c["state"] == "complete" for c in budget.calls) and bool(budget.calls)
         child_facts = facts["child"]
         passed = (child_facts.get("os_exit_code") == 0 and child_facts.get("closed_ok") is True
@@ -626,6 +648,8 @@ async def run(package, run_root, *, live=False, authorization=None, admission=No
     protection = seal_calibration(Path(manifest["calibration_root"]), [t["key"] for t in manifest["tasks"]])
     deadline = time.monotonic() + LIMITS["seconds_batch"]
     result = {"status": "running", "live": live, "manifest_sha256": sha256_file(package / "manifest.json"),
+              "evaluation_scope": manifest["evaluation_scope"]["policy"],
+              "selected_file_execution": "unverified",
               "model_requests": 0, "tasks": [], "candidate_coverage": manifest["candidate_coverage"],
               "isolation": protection, "cost_cny": None}
     for task in manifest["tasks"]:
@@ -641,7 +665,8 @@ async def run(package, run_root, *, live=False, authorization=None, admission=No
             result["status"] = "failed"
             write_json(controller / "result.json", result)
             write_json(run_root / "summary.json", {k: result[k] for k in (
-                "status", "live", "model_requests", "manifest_sha256", "candidate_coverage", "cost_cny")})
+                "status", "live", "model_requests", "manifest_sha256", "candidate_coverage", "cost_cny",
+                "evaluation_scope", "selected_file_execution")})
             raise
         result["tasks"].append(facts)
         result["model_requests"] += facts["physical_sends"] if live else 0
@@ -655,7 +680,8 @@ async def run(package, run_root, *, live=False, authorization=None, admission=No
     result["output_tokens"] = sum(c["output_tokens"] for t in result["tasks"] for c in t["calls"]) if result["input_tokens"] is not None else None
     write_json(controller / "result.json", result)
     write_json(run_root / "summary.json", {k: result[k] for k in (
-        "status", "live", "model_requests", "manifest_sha256", "candidate_coverage", "cost_cny")})
+        "status", "live", "model_requests", "manifest_sha256", "candidate_coverage", "cost_cny",
+        "evaluation_scope", "selected_file_execution")})
     return result
 
 
