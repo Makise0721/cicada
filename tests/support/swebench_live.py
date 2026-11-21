@@ -818,6 +818,13 @@ def main():
             code = 0
         except BaseException as exc:
             facts, code = {"error_type": type(exc).__name__, "error_detail": str(exc)[:300]}, 2
+            if isinstance(exc, asyncio.CancelledError):
+                # watcher 取消时记录来源: 父进程停止 (如额度封印) / 存活轮询失败 / 其他。
+                watch = diagnostics.get("watch") or {}
+                facts.update(cancelled=True, cancel_source=(
+                    "parent-stop" if watch.get("stop_seen")
+                    else "watch-unreachable" if watch.get("failures")
+                    else "unattributed"))
             traceback.print_exc()
     facts.setdefault("diagnostics", diagnostics)
     write_json(child_root / (config["phase"] + "-facts.json"), facts)

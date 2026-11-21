@@ -171,6 +171,18 @@ def classify_go(body_bytes):
     return ("normal" if cap == MODEL["max_tokens"] else "summary"), cap, MODEL["model"]
 
 
+def delivery_tristate(child_facts) -> bool | None:
+    """评测终局三态: True=已交付, False=明确未交付, None=缺少交付判定.
+
+    "没有 delivery 字段" (取消/异常路径) 与 "明确 can_deliver=false" 是不同事实,
+    不能都写成 False。
+    """
+    delivery = child_facts.get("delivery") if isinstance(child_facts, dict) else None
+    if isinstance(delivery, dict) and isinstance(delivery.get("can_deliver"), bool):
+        return delivery["can_deliver"]
+    return None
+
+
 def runtime_identity():
     return {**lifecycle.runtime_identity(),
             "tests/support/swebench_batch.py": lifecycle.source_sha256(Path(__file__)),
@@ -397,12 +409,23 @@ async def child(config_path):
     diagnostics = {"watch": {}, "streams": []}
     text = batch_task_message(config)
     facts = {}
+    cancel_source: str | None = None
     try:
         with patch.object(GoModel, "stream", lifecycle.observe_model_stream(GoModel.stream, remote, diagnostics)):
             task = asyncio.create_task(session.execute(text))
             watcher = asyncio.create_task(watch_parent(config["endpoint"], config["token"], task, diagnostics))
             try:
                 outcome = await task
+            except asyncio.CancelledError:
+                # 取消来源进事实: 额度耗尽/父进程停止经 watcher 触发, 但调试时不能靠猜。
+                watch = diagnostics.get("watch") or {}
+                if watch.get("stop_seen"):
+                    cancel_source = "parent-stop"
+                elif watch.get("failures"):
+                    cancel_source = "watch-unreachable"
+                else:
+                    cancel_source = "unattributed"
+                raise
             finally:
                 watcher.cancel()
                 await asyncio.gather(watcher, return_exceptions=True)
@@ -412,6 +435,10 @@ async def child(config_path):
                      model_elapsed_s=sum(c.elapsed_s for c in outcome.result.model_calls),
                      prompt_sha256=info.prompt_sha256, prompt_version=info.version)
     finally:
+        if cancel_source is not None:
+            # 终局未确认: 没有完整 outcome/delivery 时明确记录取消来源与本地收尾状态;
+            # 不把"缺少判定"写成一次明确的 not-delivered。
+            facts.update(cancelled=True, cancel_source=cancel_source, delivery=None)
         await lifecycle.close_process(session, log, facts)
         write_json(root / "process-1-facts.json", facts)
     return facts
@@ -618,8 +645,7 @@ async def run_task(manifest, task, root, *, offline, credential, admission, max_
                   and not broker.stopped and not budget.sealed_reason)
         facts.update(status="passed" if passed else "failed", patch_sha256=final.sha256,
                      changed_paths=final.changed_paths, token_usage_complete=complete,
-                     official_patch_passed=current_pass,
-                     engineering_delivered=bool((child_facts.get("delivery") or {}).get("can_deliver")))
+                     official_patch_passed=current_pass)
     except (Exception, asyncio.CancelledError) as exc:
         broker.stop("attempt-exception")
         facts["failure_type"] = type(exc).__name__
@@ -639,6 +665,12 @@ async def run_task(manifest, task, root, *, offline, credential, admission, max_
                      transport_observations=[asdict(o) for o in gate.observations.values()])
         if any(c["outcome"] == "uncertain" for c in facts["container_cleanup"]):
             facts["status"] = "cleanup-unconfirmed"
+        # 终局三态: True=已交付, False=明确未交付, None=缺少交付判定 (取消/异常路径)。
+        delivered = delivery_tristate(facts.get("child"))
+        facts["engineering_delivered"] = delivered
+        facts["engineering_delivery_state"] = (
+            "delivered" if delivered is True else
+            "not-delivered" if delivered is False else "unconfirmed")
         write_json(private / "result.json", facts)
     return facts
 

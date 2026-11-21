@@ -27,6 +27,18 @@ def repository(tmp_path: Path):
     return root, git, git.run("rev-parse", "HEAD", check=True).stdout.strip()
 
 
+def test_delivery_tristate_distinguishes_missing_from_explicit_false():
+    """评估 M8: 缺少交付判定与明确未交付必须能分别表达."""
+    from tests.support.swebench_batch import delivery_tristate
+
+    assert delivery_tristate({"delivery": {"can_deliver": True}}) is True
+    assert delivery_tristate({"delivery": {"can_deliver": False}}) is False
+    assert delivery_tristate({"delivery": None}) is None       # 取消: 无判定
+    assert delivery_tristate({}) is None
+    assert delivery_tristate(None) is None
+    assert delivery_tristate({"delivery": {"can_deliver": "false"}}) is None
+
+
 def test_large_patch_new_file_and_deletion_round_trip(tmp_path):
     root, git, base = repository(tmp_path)
     index = (root / ".git/index").read_bytes()
