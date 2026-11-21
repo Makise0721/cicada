@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -606,7 +607,8 @@ async def test_close_supervision_deadline_records_problem(tmp_path, monkeypatch)
     await asyncio.wait_for(hang.started.wait(), timeout=5)
     close_task = asyncio.create_task(session.aclose())
     closed = await asyncio.wait_for(close_task, timeout=10)
-    assert closed is None  # aclose 正常返回
+    # 监督到点是可读取的关闭失败 (不再吞成 None)
+    assert closed is not None and "did not finalize" in closed
     assert session.state == "closed"
     # 监督到点: 记录问题且不再回 idle / 不再接收请求
     assert "did not finalize" in (session._close_problems[0] if session._close_problems else "")
@@ -641,6 +643,89 @@ async def test_finalization_supervision_deadline_returns_nondeliverable(tmp_path
     assert session.state == "idle"  # 收尾任务已终结才回 idle
     assert session._undead_tasks == []  # 协作式取消下无僵尸任务
     await session.aclose()
+
+
+async def test_late_artifact_verification_is_not_deliverable(tmp_path, monkeypatch):
+    """评估 M1: 同步工件核验阻塞 event loop 时, 完成时刻已过截止 -> 不可交付.
+
+    计时器无法在阻塞期间运行, 因此不能靠 asyncio.wait 的 timeout 判定; 交付结论
+    必须以核验实际完成时刻为准。
+    """
+    import cicada._application.session as app_module
+
+    monkeypatch.setattr(app_module, "REQUEST_FINALIZE_SUPERVISION_S", 0.2)
+
+    def slow_artifact_check(view):
+        time.sleep(0.4)  # 同步慢读: 正是离线注入的形态
+        return ()
+
+    monkeypatch.setattr(app_module, "verify_receipt_artifacts", slow_artifact_check)
+    root = _repo(tmp_path)
+    session = await open_application(_config(root, script=_script(
+        {"tool_calls": [{"id": "c1", "name": "check",
+                         "arguments": {"action": "run", "check_id": "check-1"}}],
+         "tool_use": True},
+        {"text": "done", "stop": True},
+    ), plan=_plan(root)))
+    outcome = await asyncio.wait_for(session.execute("慢核验"), timeout=5)
+    assert outcome.decision is not None and not outcome.decision.can_deliver
+    # 计时器可能先于完成回调运行 (超时路径) 或晚于实际完成 (迟到路径); 两者都必须
+    # 明确记录核验未按时完成, 绝不把阻塞结束后的成功结果当按时交付。
+    assert "supervision deadline" in outcome.decision.blocking_reasons[0]
+    assert outcome.view is not None and outcome.view.snapshot_ref is None
+    assert outcome.exit_code == 3
+    await session.aclose()
+
+
+class StubbornFinalizeService(SlowRefreshService):
+    """收尾任务无视一次取消并继续运行: 制造请求终局后仍在运行的验证任务."""
+
+    def __init__(self, inner) -> None:
+        super().__init__(inner, delay=0.0)
+        self.entered = asyncio.Event()
+
+    async def finalize_current(self, cancel):
+        self.entered.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            await asyncio.sleep(5.0)  # 同步收尾不可立即打断的等价形态
+            raise
+
+
+async def test_cancelled_finalization_is_tracked_until_close_reports_it(tmp_path, monkeypatch):
+    """评估 M2: 取消后隔离的验证任务必须持续可追踪, 关闭不得先报成功."""
+    import cicada._application.session as app_module
+
+    monkeypatch.setattr(app_module, "_UNDEAD_GRACE_S", 0.2)
+    monkeypatch.setattr(app_module, "CLOSE_SUPERVISION_S", 0.2)
+    root = _repo(tmp_path)
+    session = await open_application(_config(root, script=_script(
+        {"tool_calls": [{"id": "c1", "name": "check",
+                         "arguments": {"action": "run", "check_id": "check-1"}}],
+         "tool_use": True},
+        {"text": "done", "stop": True},
+    ), plan=_plan(root)))
+    real_service = session._service
+    assert real_service is not None
+    stubborn = StubbornFinalizeService(real_service)
+    session._service = stubborn
+    execute_task = asyncio.create_task(session.execute("取消收尾"))
+    await asyncio.wait_for(stubborn.entered.wait(), timeout=5)
+    execute_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(execute_task, timeout=5)
+    # 宽限期后仍未终结: 会话持有强引用, 不能当成已收尾
+    assert len(session._undead_tasks) == 1 and not session._undead_tasks[0].done()
+    close_error = await asyncio.wait_for(session.aclose(), timeout=5)
+    assert session.state == "closed"
+    assert close_error is not None
+    assert "quarantined verification finalization task" in close_error
+    assert "unconfirmed" in close_error
+    # 清理仍在运行的隔离任务, 避免测试循环关闭时留下任务
+    for task in session._undead_tasks:
+        task.cancel()
+    await asyncio.gather(*session._undead_tasks, return_exceptions=True)
 
 
 async def test_late_completion_after_close_deadline_keeps_closed_terminal_state(

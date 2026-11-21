@@ -153,6 +153,12 @@ CLOSE_TASK_OWNERS = ("catalog", "login", "review", "rewind")
 _UNDEAD_GRACE_S = 2.0
 
 
+def _retrieve_task_result(task: asyncio.Task) -> None:
+    """隔离任务的终局无人消费; 取回异常, 避免 Task exception was never retrieved."""
+    if not task.cancelled():
+        task.exception()
+
+
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
@@ -1853,45 +1859,69 @@ class ApplicationSession:
             return view, evidence, decision
 
         async def _quarantine() -> None:
-            """取消收尾工作; 到宽限期仍未终结的任务保留强引用与诊断."""
+            """取消收尾工作; 任务立即进入隔离列表, 直到终结才移除.
+
+            同步 IO 不可被 cancel 打断, 隔离任务在请求终局后仍可能运行; 会话持续
+            持有强引用, 关闭时必须等到明确结果或如实报告未确认。先登记再等待:
+            即使等待本身被再次取消, 任务也不会失管。
+            """
             token.cancel()
             task.cancel()
-            _done, pending = await asyncio.wait([task], timeout=_UNDEAD_GRACE_S)
-            if pending:
+            if task.done():
+                _retrieve_task_result(task)
+                return
+            if task not in self._undead_tasks:
                 self._undead_tasks.append(task)
+                task.add_done_callback(_retrieve_task_result)
+            await asyncio.wait([task], timeout=_UNDEAD_GRACE_S)
+            if task.done():
+                self._undead_tasks = [item for item in self._undead_tasks if item is not task]
 
         task = asyncio.create_task(work())
-        while True:
-            # close 可能在等待中途锁存并收缩截止时间: 用 FIRST_COMPLETED 重估
-            shielded = asyncio.ensure_future(asyncio.shield(task))
-            latch = asyncio.ensure_future(self._close_latch.wait())
-            try:
-                remaining = self._effective_deadline(base_deadline) - time.monotonic()
-                if remaining <= 0:
-                    timed_out = True
-                    break
-                timed_out = False
-                done, _ = await asyncio.wait(
-                    {shielded, latch}, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
-                )
-            finally:
-                latch.cancel()
-            if shielded.done():
+        completed_late = False
+        try:
+            while True:
+                # close 可能在等待中途锁存并收缩截止时间: 用 FIRST_COMPLETED 重估
+                shielded = asyncio.ensure_future(asyncio.shield(task))
+                latch = asyncio.ensure_future(self._close_latch.wait())
                 try:
-                    return shielded.result()
-                except BaseException:
-                    # 外层取消/异常: 收尾任务不得成为无人持有的后台任务
-                    await _quarantine()
-                    raise
-            if latch.done():
-                continue  # close 刚锁存: 用较早的 close 截止时间重新评估
-            break  # remaining 到点: 超时路径
+                    remaining = self._effective_deadline(base_deadline) - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    await asyncio.wait(
+                        {shielded, latch}, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+                    )
+                finally:
+                    latch.cancel()
+                if shielded.done():
+                    finalized = shielded.result()
+                    # 工件核验等同步 IO 会阻塞 event loop, 等待计时器可能晚于实际
+                    # 截止才运行。交付结论以核验实际完成时刻为准: 迟到结果不可信。
+                    if time.monotonic() <= self._effective_deadline(base_deadline):
+                        return finalized
+                    completed_late = True
+                    break
+                if latch.done():
+                    continue  # close 刚锁存: 用较早的 close 截止时间重新评估
+                break  # remaining 到点: 超时路径
+        except BaseException:
+            # 外层取消/异常 (含 shielded.result() 抛出的): 收尾任务不得成为无人
+            # 持有的后台任务, 必须先隔离再让异常继续传播。
+            await _quarantine()
+            raise
         await _quarantine()
-        reason = (
-            "verification finalization did not complete before the effective "
-            "supervision deadline (request finalize window; bounded by the close "
-            "deadline once closing is latched)"
-        )
+        if completed_late:
+            reason = (
+                "verification finalization completed after the effective supervision "
+                "deadline; the late result is not trusted (request finalize window; "
+                "bounded by the close deadline once closing is latched)"
+            )
+        else:
+            reason = (
+                "verification finalization did not complete before the effective "
+                "supervision deadline (request finalize window; bounded by the close "
+                "deadline once closing is latched)"
+            )
         return (
             _unavailable_view("finalization timed out"),
             _incomplete_evidence("finalization timed out"),
@@ -2499,8 +2529,11 @@ class ApplicationSession:
 
     # --- 关闭 ----------------------------------------------------------------------
 
-    async def aclose(self) -> None:
-        """幂等关闭; 重复调用共享同一次关闭任务和结果, 不重复 stop."""
+    async def aclose(self) -> str | None:
+        """幂等关闭; 重复调用共享同一次关闭任务和结果, 不重复 stop.
+
+        返回关闭问题文本 (与 ApplicationClosed.error 同源); 干净关闭返回 None。
+        """
         if self._close_task is None:
             self._closing = True
             if self._catalog_token is not None:
@@ -2514,9 +2547,9 @@ class ApplicationSession:
             self._cancel_login_save()
             self.cancel_login()
             self._close_task = asyncio.get_running_loop().create_task(self._close())
-        await asyncio.shield(self._close_task)
+        return await asyncio.shield(self._close_task)
 
-    async def _close(self) -> None:
+    async def _close(self) -> str | None:
         # 关闭意图已锁存 (调用方 UI 应先行恢复其输入/光标模式); closing 不可逆
         self._closing = True
         self._mode_controller.broker.close()
@@ -2574,6 +2607,19 @@ class ApplicationSession:
             completion = self._ownership.completion(operation)
             if completion is not None:
                 await asyncio.shield(completion)
+        # 被隔离的收尾任务 (请求取消时同步 IO 无法立即打断) 也必须等到明确结果;
+        # 截止时间到仍未终结则如实记录未确认, 不把仍在运行的验证当关闭成功。
+        undead = [task for task in self._undead_tasks if not task.done()]
+        if undead:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                await asyncio.wait(undead, timeout=remaining)
+            self._undead_tasks = [task for task in self._undead_tasks if not task.done()]
+            if self._undead_tasks:
+                self._close_problems.append(
+                    "a quarantined verification finalization task was still running at "
+                    "the close supervision deadline; its result is unconfirmed"
+                )
         # 解除核心到应用的订阅; 应用 observer 保留到 ApplicationClosed 送达后
         self._unsubscribe_core()
         stop_error: str | None = None
@@ -2586,8 +2632,10 @@ class ApplicationSession:
         problems = list(self._close_problems)
         if stop_error is not None:
             problems.append(stop_error)
-        self._notify(ApplicationClosed("; ".join(problems) if problems else None))
+        error = "; ".join(problems) if problems else None
+        self._notify(ApplicationClosed(error))
         self._observers.clear()
+        return error
 
 
 def _unavailable_view(reason: str) -> VerificationView:
