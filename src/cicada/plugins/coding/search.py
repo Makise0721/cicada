@@ -464,10 +464,16 @@ async def run_grep(
                 truncated = True
                 reason = reason or "limit"
                 break
-            block, taken = _cap_block(block, remaining)
+            matched_before = len(block.matched)
+            block, taken = _cap_block(block, remaining, context)
             rows.append(_render_block(workspace, block))
             shown += taken
             remaining -= taken
+            if taken < matched_before:
+                # 单块内被裁掉的命中同样是省略: 不得在最后一个块上静默报 complete
+                truncated = True
+                reason = reason or "limit"
+                break
         if truncated:
             break
     _checkpoint(cancel, started)  # 渲染前仍验证截止, 不把超时扫描当完整结果
@@ -593,11 +599,15 @@ def _make_block(
     )
 
 
-def _cap_block(block: Block, room: int) -> tuple[Block, int]:
+def _cap_block(block: Block, room: int, context: int) -> tuple[Block, int]:
+    """把块裁到 room 条命中; 保留的命中带原有上下文, 被裁掉的命中行不混作上下文."""
     if len(block.matched) <= room:
         return block, len(block.matched)
     allowed = set(block.matched[:room])
-    keep = [item for item in block.lines if item[0] in allowed]
+    last_kept = block.matched[room - 1]
+    next_dropped = block.matched[room]
+    end = min(last_kept + context, next_dropped - 1)
+    keep = [item for item in block.lines if item[0] <= end]
     return Block(block.relative_path, tuple(sorted(allowed)), tuple(keep)), room
 
 

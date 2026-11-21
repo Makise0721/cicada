@@ -323,6 +323,30 @@ async def test_grep_limit_truncates(repo):
     assert "complete=false" in rendered.content
 
 
+async def test_grep_capped_merged_block_reports_truncation_and_keeps_context(repo):
+    """评估 M5: 单块内命中被裁掉也必须标 truncated, 保留命中带所请求的上下文."""
+    workspace, inventory = repo
+    (workspace.root / "multi.txt").write_text(
+        "zero\nneedle one\nctx a\nctx b\nctx c\nneedle two\nctx d\nctx e\nctx f\n",
+        encoding="utf-8",
+    )
+    git(workspace.root, "add", "multi.txt")
+    rendered, _ = await run_grep(
+        workspace, inventory, pattern="needle", raw_path="multi.txt", include="**/*",
+        ignore_case=False, context=2, limit=1, cancel=CancelToken(),
+    )
+    assert rendered.shown == 1
+    assert rendered.truncated is True
+    assert "complete=false" in rendered.content
+    rows = [json.loads(line) for line in rendered.content.splitlines() if line.startswith("{")]
+    assert len(rows) == 1
+    block = rows[0]
+    assert block["lines"] == "1-4"
+    assert block["text"][1] == ">2:needle one"  # 保留的命中
+    assert block["text"][2] == " 3:ctx a"      # 命中后的上下文仍显示
+    assert all("needle two" not in line for line in block["text"])  # 被裁命中不冒充上下文
+
+
 @pytest.mark.parametrize(
     "pattern,kind",
     [("", "invalid_pattern"), ("a\nb", "invalid_pattern"), ("x" * 1500, "invalid_pattern")],

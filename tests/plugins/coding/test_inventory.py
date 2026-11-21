@@ -53,6 +53,22 @@ async def test_inventory_excludes_tracked_subtrees_but_not_same_named_file(tmp_p
     assert ".venv" in inventory.exclusions
 
 
+async def test_inventory_excludes_internal_staging_material(tmp_path):
+    """评估 M6: 跨卷发布保留的 `.cicada-mutation-<32hex>` 暂存材料不入用户清单."""
+    git(tmp_path, "init", "-q")
+    staging = tmp_path / (".cicada-mutation-" + "a" * 32)
+    staging.mkdir()
+    (staging / "old.bak").write_text("internal", encoding="utf-8")
+    lookalike = tmp_path / ".cicada-mutation-not-a-marker"
+    lookalike.mkdir()
+    (lookalike / "notes.txt").write_text("user", encoding="utf-8")
+    (tmp_path / "src.py").write_text("x", encoding="utf-8")
+    git(tmp_path, "add", ".")
+    inventory = await GitInventory(Workspace.create(tmp_path)).list_files(CancelToken())
+    assert inventory.paths == (".cicada-mutation-not-a-marker/notes.txt", "src.py")
+    assert inventory.excluded_count == 1
+
+
 async def test_inventory_preserves_gitlink_symlink_modes_and_merge_duplicates(tmp_path):
     git(tmp_path, "init", "-q")
     oid = git(tmp_path, "hash-object", "-w", "--stdin", input=b"object").strip()

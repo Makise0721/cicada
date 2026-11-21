@@ -15,7 +15,12 @@ from pathlib import Path, PurePosixPath
 
 from cicada.core.cancel import CancelToken
 from cicada.plugins.coding.git_io import GitIOError, read_git
-from cicada.plugins.coding.inventory import DEFAULT_EXCLUSIONS, GitInventory, InventoryError
+from cicada.plugins.coding.inventory import (
+    DEFAULT_EXCLUSIONS,
+    GitInventory,
+    InventoryError,
+    is_internal_staging_part,
+)
 from cicada.plugins.coding.workspace import Workspace
 from cicada.review import ReviewGroupState, ReviewItem, ReviewPreview, ReviewSnapshot
 from cicada.runtime.plugin import PluginContext, PluginDefinition
@@ -212,11 +217,18 @@ class ChangeReview:
 
     def _included(self, path: str) -> bool:
         parts = path.split("/")
-        if any(part.casefold() in DEFAULT_EXCLUSIONS for part in parts[:-1]):
+        folded = [part.casefold() for part in parts]
+        if any(part in DEFAULT_EXCLUSIONS for part in folded[:-1]):
+            return False
+        # Cicada 自己的跨卷发布暂存材料不属于用户变更证据。
+        if any(is_internal_staging_part(part) for part in folded[:-1]):
             return False
         _, _, directory = self._inventory._inspect_path(parts)
         # 删除目录中的默认排除路径同样不纳入正文。
-        return not (parts[-1].casefold() in DEFAULT_EXCLUSIONS and directory)
+        if directory and (folded[-1] in DEFAULT_EXCLUSIONS
+                          or is_internal_staging_part(folded[-1])):
+            return False
+        return True
 
     async def capture(self, review_id: str, cancel: CancelToken) -> ReviewSnapshot:
         observation = _Observation(self.workspace.root, cancel)

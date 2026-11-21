@@ -26,6 +26,21 @@ QUERY_TIMEOUT_S = 10.0
 # 清单逐条路径都要逐段 lstat: 让出控制权的时间间隔 (单次连续占用 ≈ 它 + 一条路径)。
 YIELD_AFTER_S = 0.01
 
+_STAGING_PREFIX = ".cicada-mutation-"
+
+
+def is_internal_staging_part(part: str) -> bool:
+    """跨卷发布的单次暂存目录名 (`.cicada-mutation-<32 hex>`)。
+
+    发布异常保留材料时它可能留在用户项目里; 它是 Cicada 自有材料, 不属于用户
+    源码清单 (快照身份、搜索候选与变更证据都不得包含)。
+    """
+    folded = part.casefold()
+    if not folded.startswith(_STAGING_PREFIX):
+        return False
+    marker = folded[len(_STAGING_PREFIX):]
+    return len(marker) == 32 and all(char in "0123456789abcdef" for char in marker)
+
 
 class InventoryError(WorkspaceError):
     """整个清单失败；不得把部分候选解释为完整搜索范围."""
@@ -177,6 +192,9 @@ class GitInventory:
             self._checkpoint(cancel, deadline)
             parts = path.split("/")
             if any(p.casefold() in DEFAULT_EXCLUSIONS for p in parts[:-1]):
+                excluded += 1
+                continue
+            if any(is_internal_staging_part(p) for p in parts[:-1]):
                 excluded += 1
                 continue
             exists, reparse, directory = self._inspect_path(parts)
