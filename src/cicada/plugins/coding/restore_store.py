@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -47,6 +48,8 @@ BLOB_TOTAL_LIMIT_BYTES = 512 * 1024 * 1024
 POINT_MAX_AGE_DAYS = 30
 # C2 限额: 每点条目上限; 超出标 incomplete, 已捕获部分仍可用
 MAX_ENTRIES_PER_POINT = 10_000
+# 跨实例互斥: 捕获 (blob -> 索引行) 与清理 (读引用 -> 删 blob) 不得交错。
+WORKSPACE_LOCK_TIMEOUT_S = 10.0
 
 AVAILABLE = "available"
 EXPIRED = "expired"
@@ -225,6 +228,81 @@ def _new_point_id() -> str:
     return f"rp-{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
 
 
+class _WorkspaceLock:
+    """还原存储的跨实例/跨进程互斥锁 (锁定 restore 自有目录内的 `.lock`).
+
+    同一工作区可由多个会话进程打开: 进程内 threading 锁盖不住另一个实例的清理。
+    捕获必须把"blob 落盘 -> 索引行落盘"作为一个互斥区间, 清理读引用与删 blob
+    同理; 否则另一方会在两者之间把刚写入的材料当无引用删掉。同一实例内的嵌套
+    调用 (捕获中触发保留维护) 按深度重入。
+    """
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._fd: int | None = None
+        self._depth = 0
+
+    @contextlib.contextmanager
+    def hold(self):
+        self._acquire()
+        try:
+            yield
+        finally:
+            self._release()
+
+    def _acquire(self) -> None:
+        if self._depth:
+            self._depth += 1
+            return
+        self._fd = _lock_file(self._path)
+        self._depth = 1
+
+    def _release(self) -> None:
+        self._depth -= 1
+        if self._depth:
+            return
+        fd, self._fd = self._fd, None
+        if fd is not None:
+            _unlock_file(fd)
+
+
+def _lock_file(path: Path) -> int:
+    """独占打开并加锁; 超时报明确忙碌错误 (调用方决定拒绝捕获或跳过清理)."""
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags, 0o600)
+    deadline = time.monotonic() + WORKSPACE_LOCK_TIMEOUT_S
+    while True:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                raise RestoreStoreError(
+                    "another session is using the workspace restore store; "
+                    "capture and cleanup must not overlap") from None
+            time.sleep(0.05)
+
+
+def _unlock_file(fd: int) -> None:
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 class RestoreStore:
     """单一工作区的还原点引擎: 捕获汇 + 存储 + 保留是同一实例 (线程安全)."""
 
@@ -232,11 +310,15 @@ class RestoreStore:
         self._root = Path(root)
         self._data_dir = Path(data_dir) if data_dir is not None else self._root / ".cicada"
         self._lock = threading.RLock()
+        self._workspace_lock = _WorkspaceLock(self._restore_root() / ".lock")
         self._context: _RequestContext | None = None
         # 收尾来源标记写失败时按会话挂起 (见 end_request): 待本会话下一次成功追加时
         # 一并落盘, 期间读取方也按挂起集合如实标注, 不把中断伪称成已完成。
         self._pending_markers: dict[str, list[dict]] = {}
         self._warnings: list[str] = []
+        # 已识别尾部中断的会话: 恢复读取照常进行, 但在索引修复前不回收 blob
+        # (无法确认该次捕获引用的材料), 也不重复告警。
+        self._torn_tails: set[str] = set()
 
     # ---- 捕获汇 (FileAccess 调用; 均在 FileAccess 队列内, 同步阻塞) ----
 
@@ -267,6 +349,8 @@ class RestoreStore:
         """
         with self._lock:
             context = self._context
+            self._context = None
+            marker = None
             if context is not None and context.point_id is not None and (
                 interrupted or context.noted_seq is None
             ):
@@ -276,14 +360,25 @@ class RestoreStore:
                     entries=(), seq=None,
                     winerror=None,
                 )
-                try:
-                    self._append_row(marker)
-                except (OSError, RestoreStoreError):
-                    # 标记写失败不能抛 (收尾路径无从处理), 但也不能就此伪称该点已提交:
-                    # 挂起待本会话下次成功追加时补记, 期间读取方按挂起集合如实标注 (裁决 4)。
+            try:
+                if marker is not None or self._restore_root().is_dir():
+                    self._ensure_own_dirs()
+                    with self._workspace_lock.hold():
+                        if marker is not None:
+                            try:
+                                self._append_row(marker)
+                            except (OSError, RestoreStoreError):
+                                # 标记写失败不能抛 (收尾路径无从处理), 但也不能就此伪称
+                                # 该点已提交: 挂起待本会话下次成功追加时补记, 期间读取
+                                # 方按挂起集合如实标注 (裁决 4)。
+                                self._pending_markers.setdefault(
+                                    context.session_id, []).append(marker)
+                        self._maintain_retention()
+            except (OSError, RestoreStoreError) as exc:
+                # 另一个会话正在使用存储: 收尾不阻断请求, 标记保持挂起语义。
+                if marker is not None:
                     self._pending_markers.setdefault(context.session_id, []).append(marker)
-            self._context = None
-            self._maintain_retention()
+                self._warnings.append(f"restore close deferred: {exc}")
 
     def _maintain_retention(self, *, protected: str | None = None) -> None:
         try:
@@ -302,13 +397,21 @@ class RestoreStore:
         with self._lock:
             return self._context.point_id if self._context is not None else None
 
+    @contextlib.contextmanager
+    def _storage_guard(self):
+        """写入互斥区间: 先建自有目录 (锁文件在 restore 根内), 再取工作区锁."""
+        self._ensure_own_dirs()
+        self._check_own(self._restore_root() / ".lock")
+        with self._workspace_lock.hold():
+            yield
+
     def capture(self, *, path: str, op: str, before: bytes | None,
                 after: bytes) -> CaptureTicket:
         """发布前落盘: before/after blob -> fsync -> 预行 append -> fsync (C2).
 
         同 (点, 路径) 只保留首份 before 与首份 op; 后续修改重复该 before/op 并更新 after.
         """
-        with self._lock:
+        with self._lock, self._storage_guard():
             context = self._context
             if context is None:
                 raise RestoreStoreError(
@@ -354,7 +457,7 @@ class RestoreStore:
         """发布在同一队列内落定后追加结算行; 失败时预行保持 unknown (不假报)."""
         if commit_state not in COMMIT_STATES:
             raise RestoreStoreError(f"unknown commit state {commit_state!r}")
-        with self._lock:
+        with self._lock, self._storage_guard():
             context = self._context
             if context is None:
                 raise RestoreStoreError(
@@ -377,7 +480,7 @@ class RestoreStore:
         索引行的 seq 在补记前一律为 null; 补记追加一条无条目的结算行携带真实 seq,
         读取方按点取最后非空 seq。
         """
-        with self._lock:
+        with self._lock, self._storage_guard():
             context = self._context
             if context is None or context.point_id is None or seq is None:
                 return
@@ -396,7 +499,7 @@ class RestoreStore:
                        source_point: str,
                        paths: tuple[tuple[str, bytes | None, bytes | None], ...]) -> str:
         """完整备份先于工作区发布；before=None 是可还原的缺失 tombstone。"""
-        with self._lock:
+        with self._lock, self._storage_guard():
             if self._context is not None:
                 raise RestoreStoreError("request capture is still active")
             context = _RequestContext(None, epoch_id, _checked_session_id(session_id))
@@ -420,7 +523,7 @@ class RestoreStore:
 
     def finish_restore(self, session_id: str, backup_point_id: str, results: tuple) -> None:
         """追加执行事实；不把备份的候选 after 冒称为已经全部发布。"""
-        with self._lock:
+        with self._lock, self._storage_guard():
             context = _RequestContext(None, None, _checked_session_id(session_id))
             row = _index_row(context, row=ROW_SETTLE, point_id=backup_point_id,
                              kind=KIND_PRE_RESTORE, commit_state="unknown", source="committed",
@@ -473,8 +576,10 @@ class RestoreStore:
             if not self._restore_root().is_dir():
                 return ()
             try:
-                self._drop_stale_points(warnings)
-                self._enforce_retention(warnings)
+                self._check_own(self._restore_root() / ".lock")
+                with self._workspace_lock.hold():
+                    self._drop_stale_points(warnings)
+                    self._enforce_retention(warnings)
             except Exception as exc:  # 清理永不阻断启动; 事实以告警呈现
                 warnings.append(f"{self._restore_root()}: maintenance aborted: {exc}")
         return tuple(warnings)
@@ -514,6 +619,11 @@ class RestoreStore:
                 # 故放弃本次回收, 只如实告警 (逐出判定也不完整, 一并放弃)。
                 complete = False
                 warnings.append(f"{path}: {exc}")
+            else:
+                if path.stem in self._torn_tails:
+                    # 尾部中断的捕获可能引用了尚未登记的材料; 与索引不可读同口径,
+                    # 本轮不回收 blob, 待下一次成功写入修复索引后恢复回收。
+                    complete = False
         if not complete:
             for stale in sorted(self._points_dir().glob(".tmp-*")):
                 self._delete_own_file(stale, warnings)
@@ -667,19 +777,47 @@ class RestoreStore:
         line = json.dumps(row, ensure_ascii=False, sort_keys=True,
                           separators=(",", ":"), allow_nan=False)
         try:
-            # 崩溃可能留下缺尾换行的半行; 先补回行边界, 否则本次追加会与它粘成一行,
-            # 被读取方整行丢弃——预行的落盘证据会静默消失, 发布出去的改动就没有还原点。
-            with open(path, "a+b") as handle:
+            try:
+                handle = open(path, "r+b")
+            except FileNotFoundError:
+                handle = open(path, "w+b")
+            with handle:
+                self._repair_tail(handle, path)
                 handle.seek(0, os.SEEK_END)
-                if handle.tell() > 0:
-                    handle.seek(-1, os.SEEK_END)
-                    if handle.read(1) != b"\n":
-                        handle.write(b"\n")
                 handle.write((line + "\n").encode("utf-8"))
                 handle.flush()
                 os.fsync(handle.fileno())
         except OSError as exc:
             raise RestoreStoreError(f"cannot append the restore index {path}: {exc}") from exc
+
+    def _repair_tail(self, handle, path: Path) -> None:
+        """写入前修复文件尾: 未写完的半行截掉, 完整记录只缺换行时补回行边界.
+
+        崩溃可能留下缺尾换行的完整记录, 也可能留下写到一半的行。前者补换行即可;
+        后者若只补换行, 它会变成读取方无法解析的内部行, 整个会话再次被阻断——
+        故先按最后行边界截断, 并结束该会话的"尾部中断"标记 (索引已修复)。
+        """
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            return
+        handle.seek(0)
+        data = handle.read()
+        cut = data.rfind(b"\n") + 1
+        tail = data[cut:]
+        if not tail:
+            return
+        if _decode_row(tail) is not None:
+            handle.seek(0, os.SEEK_END)
+            handle.write(b"\n")
+            return
+        handle.seek(cut)
+        handle.truncate()
+        handle.flush()
+        os.fsync(handle.fileno())
+        self._torn_tails.discard(path.stem)
+        self._warnings.append(
+            f"{path}: discarded an interrupted trailing restore index row before appending; "
+            "earlier restore points are intact")
 
     def _flush_pending_markers(self, session_id: str) -> None:
         """把挂起的来源标记补写进索引; 失败保留挂起 (读取方仍按挂起集合标注)."""
@@ -707,15 +845,33 @@ class RestoreStore:
         except OSError as exc:
             raise RestoreStoreError(f"cannot read the restore index {path}: {exc}") from exc
         rows: list[dict] = []
-        for line in raw.split(b"\n"):
+        segments = raw.split(b"\n")
+        torn = False
+        for index, line in enumerate(segments):
             if not line.strip():
                 continue
             row = _decode_row(line)
             if row is not None:
                 rows.append(row)
-            else:
-                raise RestoreStoreError(f"unreadable restore index row: {path}; materials retained")
+                continue
+            # 崩溃可能留下写到一半的末行 (没有行边界)。可识别的尾部中断不阻断会话:
+            # 之前完整记录照常返回, 该段留待下一次写入前截掉; 内部坏行仍整体报错。
+            if index == len(segments) - 1 and not raw.endswith(b"\n"):
+                torn = True
+                continue
+            raise RestoreStoreError(f"unreadable restore index row: {path}; materials retained")
+        if torn:
+            self._note_torn_tail(session_id, path)
         return rows
+
+    def _note_torn_tail(self, session_id: str, path: Path) -> None:
+        """记录一次尾部中断恢复; 同一会话只告警一次 (读取路径会被反复调用)."""
+        if session_id in self._torn_tails:
+            return
+        self._torn_tails.add(session_id)
+        self._warnings.append(
+            f"{path}: ignored an interrupted trailing restore index row; earlier restore "
+            "points are intact and their materials are retained")
 
     def _delete_own_file(self, path: Path, warnings: list[str]) -> None:
         try:

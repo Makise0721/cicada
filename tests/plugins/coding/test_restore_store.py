@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import stat
+import threading
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -326,6 +327,89 @@ def test_blob_integrity_and_malformed_index_preserve_materials(tmp_path):
         handle.write(b'{"truncated":\n')
     assert store.maintenance()
     assert blob.read_bytes() == b"wrong"  # 索引不可读时放弃回收
+
+
+def test_concurrent_cleanup_cannot_reclaim_capture_in_progress(tmp_path, monkeypatch):
+    """评估 M3: 同一工作区的另一实例清理不得删掉捕获中的材料.
+
+    捕获 (blob 落盘 -> 索引行) 与清理 (读引用 -> 删 blob) 必须以工作区级互斥
+    串行; 进程内 threading 锁盖不住另一个 RestoreStore 实例。
+    """
+    ws, store = make(tmp_path)
+    other = RestoreStore(ws.root)
+    store.begin_request("req-1", "epoch", "sess-1")
+    entered, release = threading.Event(), threading.Event()
+    real_store_blob = store._store_blob
+    stored = {"count": 0}
+
+    def paused_store_blob(data):
+        sha = real_store_blob(data)
+        stored["count"] += 1
+        if stored["count"] == 1:
+            entered.set()
+            assert release.wait(5)
+        return sha
+
+    monkeypatch.setattr(store, "_store_blob", paused_store_blob)
+    captured = {}
+
+    def capture():
+        captured["ticket"] = store.capture(
+            path="a.txt", op="create", before=None, after=b"payload\n")
+
+    worker = threading.Thread(target=capture)
+    worker.start()
+    try:
+        assert entered.wait(5), "capture did not reach the blob store step"
+        # 另一实例的清理在捕获互斥区间外: 有时间限的获取失败 -> 不回收任何材料
+        monkeypatch.setattr(restore_store, "WORKSPACE_LOCK_TIMEOUT_S", 0.2)
+        warnings = other.maintenance()
+        assert warnings and "restore store" in warnings[0]
+    finally:
+        release.set()
+        worker.join(5)
+    assert not worker.is_alive()
+    ticket = captured["ticket"]
+    store.settle(ticket, commit_state="committed")
+    store.note_commit(1)
+    store.end_request()
+    point = store.read_points("sess-1")[0]
+    assert point.availability == AVAILABLE
+    assert store.read_blob(point.entries[0].after_sha256) == b"payload\n"
+
+
+def test_torn_trailing_index_row_is_recovered_and_repaired(tmp_path):
+    """评估 M4: 未写完的索引末行不阻断会话; 旧点可读, 材料保留, 捕获可继续."""
+    ws, store = make(tmp_path)
+    store.begin_request("req-1", "epoch", "sess-1")
+    ticket = store.capture(path="a.txt", op="create", before=None, after=b"one\n")
+    store.settle(ticket, commit_state="committed")
+    store.note_commit(1)
+    store.end_request()
+    index = ws.root / ".cicada" / "restore" / "points" / "sess-1.jsonl"
+    with index.open("ab") as handle:
+        handle.write(b'{"version":1,"row":"entry","point_id":"rp-torn"')  # 中断写入的半行
+    # 旧点仍可列出, 尾部中断有明确恢复结果
+    points = store.read_points("sess-1")
+    assert [point.point_id for point in points] == [ticket.point_id]
+    assert any("interrupted trailing restore index row" in warning
+               for warning in store.take_warnings())
+    # 未确认材料保留: 尾部中断期间保留维护不回收 blob
+    orphan = ws.root / ".cicada" / "restore" / "blobs" / ("f" * 64)
+    orphan.write_bytes(b"unconfirmed\n")
+    store.maintenance()
+    assert orphan.exists()
+    assert store.read_blob(ticket.after_sha256) == b"one\n"
+    # 恢复后能继续捕获: 下一次写入前截掉半行, 索引保持可解析
+    store.begin_request("req-2", "epoch", "sess-1")
+    second = store.capture(path="b.txt", op="create", before=None, after=b"two\n")
+    store.settle(second, commit_state="committed")
+    store.end_request()
+    assert b"rp-torn" not in index.read_bytes()
+    by_point = {point.point_id: [entry.path for entry in point.entries]
+                for point in store.read_points("sess-1")}
+    assert by_point[second.point_id] == ["b.txt"]
+    assert store.read_blob(second.after_sha256) == b"two\n"
 
 
 async def test_index_tail_without_newline_does_not_swallow_next_capture(tmp_path):
