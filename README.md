@@ -2,7 +2,7 @@
 
 Cicada 是跑在 Windows 终端里的 AI 编程助手。你用自然语言说要做什么，它在当前项目里读代码、改文件、执行命令、跑你指定的检查，再把结果告诉你。
 
-它不接管你的编辑器，也不用另开界面：一个终端窗口就是全部。它每一步做了什么都会显示出来，改过的文件可以撤回，对话会保存下来下次接着聊。模型可以用 DeepSeek，也可以用任何 OpenAI Chat 兼容的服务。
+它不接管你的编辑器，也不用另开界面：一个终端窗口就是全部。它每一步做了什么都会显示出来；文件工具（edit/write）改过的内容可以撤回，PowerShell、检查命令和外部进程的改动不在撤回范围；对话会保存下来下次接着聊。模型可以用 DeepSeek，也可以用任何 OpenAI Chat 兼容的服务。
 
 当前版本 0.1.0a4，预览阶段，只支持 Windows。每个版本的变更和已知问题见 [Releases](https://github.com/Makise0721/cicada/releases)。
 
@@ -14,7 +14,7 @@ Cicada 是跑在 Windows 终端里的 AI 编程助手。你用自然语言说要
 cicada
 ```
 
-第一次启动会让你填 API Key，填一次就记住。之后直接输入想做的事，Enter 发送，Shift+Enter 换行，Ctrl+D 退出。输入 `/` 能看到全部功能：换模型、换执行档（只读 / 动手前先问你 / 全自动）、找回以前的对话。
+第一次启动会让你填 API Key，填一次就记住。之后直接输入想做的事，Enter 发送，Shift+Enter 换行，Ctrl+D 退出。输入 `/` 能看到全部功能：换模型、换执行档（只读 / PowerShell 动手前先问你 / 全自动）、找回以前的对话。审批档只拦 PowerShell 命令，文件写入与修改不会逐次询问。
 
 需要先装 Python 3.12 和 uv。安装时从 [Releases](https://github.com/Makise0721/cicada/releases) 下载最新 wheel 和同一发布里的 `requirements-windows-py312.txt`，在下载目录执行：
 
