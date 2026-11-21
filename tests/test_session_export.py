@@ -53,14 +53,28 @@ def test_collect_does_not_assign_process_metrics_to_history(tmp_path):
         process_model_calls=(ModelCallCompleted(
             run_id="new-run", turn_index=0, stop_reason="stop",
             metrics=ModelMetrics(input_tokens=987, output_tokens=123), elapsed_s=0.5),),
+        process_summary_calls=(),
     )
     payload = collect(session)
     assert all(message["metrics"] is None for message in payload["messages"]
                if message["kind"] == "assistant")
-    assert payload["metrics"]["input_tokens"] == 987
-    assert payload["metrics"]["calls"] == 1
+    assert payload["metrics"]["ordinary"]["input_tokens"]["known_total"] == 987
+    assert payload["metrics"]["ordinary"]["input_tokens"]["known_calls"] == 1
+    assert payload["metrics"]["ordinary"]["calls"] == 1
+    assert payload["metrics"]["summary"]["calls"] == 0
     session.history = (UserMessage("after clear"), AssistantMessage("answer"))
     assert collect(session)["messages"][-1]["metrics"] is None
+
+
+def _empty_metrics() -> dict:
+    return {
+        "calls": 0,
+        "input_tokens": {"known_total": None, "known_calls": 0},
+        "output_tokens": {"known_total": None, "known_calls": 0},
+        "cache_hit_input_tokens": {"known_total": None, "known_calls": 0},
+        "cache_miss_input_tokens": {"known_total": None, "known_calls": 0},
+        "elapsed_s": None,
+    }
 
 
 def _payload(**overrides) -> dict:
@@ -81,12 +95,50 @@ def _payload(**overrides) -> dict:
         "system_prompt": "You are Cicada.",
         "messages": [],
         "metrics": {
-            "calls": 0, "input_tokens": None, "output_tokens": None,
-            "cache_hit_input_tokens": None, "cache_miss_input_tokens": None, "elapsed_s": None,
+            "ordinary": _empty_metrics(),
+            "summary": _empty_metrics(),
         },
     }
     payload.update(overrides)
     return payload
+
+
+def test_metrics_card_reports_coverage_per_field_and_includes_summary():
+    """评估 M11: 部分调用无计量时标明已报告调用数; 摘要调用纳入同一张卡片."""
+    from cicada.context_policy import SummaryOutcome
+    from cicada.core.events import ModelCallCompleted
+    from cicada.core.ports import ModelMetrics
+    from cicada.session_export import collect
+
+    class _Session:
+        state = "idle"
+        history = ()
+        config = type("C", (), {
+            "workspace": Path("C:/work"), "model_label": "fake",
+            "max_turns": 5, "system_prompt": "sys",
+        })()
+        persistence = None
+        tool_names = ()
+        reasoning_effort = type("R", (), {"enabled": False, "current": None})()
+        process_model_calls = (
+            ModelCallCompleted(run_id="r", turn_index=0, stop_reason="stop",
+                               metrics=ModelMetrics(input_tokens=17, output_tokens=5),
+                               elapsed_s=0.1),
+            ModelCallCompleted(run_id="r", turn_index=1, stop_reason="stop",
+                               metrics=None, elapsed_s=0.2),
+        )
+        process_summary_calls = (
+            SummaryOutcome(ok=True, metrics=ModelMetrics(input_tokens=3, output_tokens=1)),
+        )
+
+    payload = collect(_Session())
+    assert payload["metrics"]["ordinary"]["calls"] == 2
+    assert payload["metrics"]["ordinary"]["input_tokens"] == {
+        "known_total": 17, "known_calls": 1}
+    html = render_html(payload)
+    assert "17（1/2 次调用有计量）" in html
+    assert "3（1/1 次调用有计量）" in html
+    assert "摘要调用次数" in html
 
 
 def test_render_escapes_model_output():
@@ -175,6 +227,7 @@ def test_collect_maps_history_and_metrics():
         tool_names = ("read",)
         reasoning_effort = type("R", (), {"enabled": False, "current": None})()
         process_model_calls = ()
+        process_summary_calls = ()
 
     blocks = collect(_Session())["messages"]
     assert [block["kind"] for block in blocks] == ["user", "assistant"]
@@ -210,6 +263,7 @@ def test_export_opens_browser_only_when_asked(tmp_path, monkeypatch):
         tool_names = ()
         reasoning_effort = type("R", (), {"enabled": False, "current": None})()
         process_model_calls = ()
+        process_summary_calls = ()
 
     quiet = session_export.export_session_html(_Session(), open_browser=False)
     assert quiet.opened is False and quiet.path.exists() and calls == []

@@ -1142,16 +1142,33 @@ def _diff_block(
         lines.append("--- textual diff not produced (binary content)")
         return "\n".join(lines) + "\n"
     before = files.get(change.relative_path)
-    before_text = (before.data if before is not None else b"").decode("utf-8-sig")
-    after_text = final_bytes.get(change.relative_path, b"").decode("utf-8-sig")
+    before_bytes = before.data if before is not None else b""
+    after_bytes = final_bytes.get(change.relative_path, b"")
+    if change.newline_changed:
+        lines.append(
+            f"--- line endings: {_newline_style(before_bytes)} -> "
+            f"{_newline_style(after_bytes)}")
+    before_text = before_bytes.decode("utf-8-sig")
+    after_text = after_bytes.decode("utf-8-sig")
     lines.extend(difflib.unified_diff(
-        before_text.splitlines(keepends=False),
-        after_text.splitlines(keepends=False),
+        _diff_lines(before_text),
+        _diff_lines(after_text),
         fromfile=f"a/{change.relative_path}",
         tofile=f"b/{change.relative_path}",
         lineterm="",
     ))
     return "\n".join(lines) + "\n"
+
+
+_NO_NEWLINE_MARKER = "\\ No newline at end of file"
+
+
+def _diff_lines(text: str) -> list[str]:
+    """末尾换行也参与差异: 缺结尾换行时追加标准标记行, 与还原预览同口径."""
+    lines = text.splitlines(keepends=False)
+    if text and not text.endswith(("\n", "\r")):
+        lines.append(_NO_NEWLINE_MARKER)
+    return lines
 
 
 def _is_binary(data: bytes) -> bool:
@@ -1170,11 +1187,23 @@ def _has_bom(data: bytes) -> bool:
 
 
 def _newline_style(data: bytes) -> str:
+    """换行事实: 出现的换行种类 (混合单列) 与是否以换行结束.
+
+    只比较种类会漏掉"删除末尾换行"和"LF/CRLF 混用程度变化"; 这两种都属于
+    newline_changed, 交付工件必须能指出可读差异。
+    """
+    rest = data.replace(b"\r\n", b"")
+    kinds: list[str] = []
     if b"\r\n" in data:
-        return "crlf"
-    if b"\n" in data:
-        return "lf"
-    return "none"
+        kinds.append("crlf")
+    if b"\n" in rest:
+        kinds.append("lf")
+    if b"\r" in rest:
+        kinds.append("cr")
+    if not kinds:
+        return "none"
+    ending = "final" if data.endswith((b"\r", b"\n")) else "no-final"
+    return "+".join(kinds) + ":" + ending
 
 
 def verification_plugin(plan: VerificationPlan) -> PluginDefinition:

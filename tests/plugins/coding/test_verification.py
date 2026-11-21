@@ -773,6 +773,34 @@ async def test_binary_and_encoding_changes_are_reported_without_fake_text_diff(r
     assert "newline_changed" in body and "bom_changed" in body
 
 
+def test_newline_style_detects_mixed_and_final_newline():
+    """评估 M12: 末尾换行与混合换行都属于可判定的换行变化."""
+    from cicada.plugins.coding.verification import _newline_style
+
+    assert _newline_style(b"a\nb") == "lf:no-final"
+    assert _newline_style(b"a\nb\n") == "lf:final"
+    assert _newline_style(b"a\r\nb\n") == "crlf+lf:final"
+    assert _newline_style(b"a\r\nb\r\n") == "crlf:final"
+    assert _newline_style(b"no line break") == "none"
+
+
+async def test_trailing_newline_removal_is_a_readable_diff(repo):
+    """评估 M12: 只删末尾换行时, 最终工件不得只剩两个 hash."""
+    (repo / "sample.py").write_text("VALUE = 1\nVALUE2 = 2\n", encoding="utf-8")
+    git(repo, "add", "sample.py")
+    git(repo, "commit", "-q", "-m", "two-line baseline")
+    verifier = await initialized(repo, passing())
+    (repo / "sample.py").write_bytes(b"VALUE = 1\nVALUE2 = 2")  # 与基线只差末尾换行
+    evidence = await verifier.finalize(CancelToken())
+    assert evidence.complete is True, evidence.error
+    change = next(c for c in evidence.changes if c.relative_path == "sample.py")
+    assert change.kind == "modified"
+    assert change.newline_changed is True
+    body = evidence.artifact_path.read_text(encoding="utf-8")
+    assert "\\ No newline at end of file" in body
+    assert "-> lf:no-final" in body
+
+
 async def test_dirty_start_is_the_baseline_and_is_not_reset(repo):
     # 启动时已有未提交改动: 基线用真实内容, 不自动重置用户工作; 之后的改动才是变更。
     # write_text 在 Windows 落 CRLF, 因此断言以磁盘真实 bytes 为准。

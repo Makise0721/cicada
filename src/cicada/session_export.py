@@ -4,7 +4,8 @@
 - diagnostic_export 只导元数据白名单, **不含**对话、思考、工具正文, 用于反馈
   时附给维护者; 本模块导的是**给人看的完整会话记录**, 含对话与工具正文。
 - 只读 session 的公开出口 (history / config / persistence / tool_names /
-  process_model_calls), 不碰私有字段、不执行工具、不重新判定交付。
+  process_model_calls / process_summary_calls), 不碰私有字段、不执行工具、
+  不重新判定交付。
 - 输出单文件 HTML (内联 CSS, 无外部资源), 失败不留半成品。
 """
 
@@ -104,7 +105,10 @@ def collect(session) -> dict:
         "tools": list(session.tool_names),
         "system_prompt": config.system_prompt,
         "messages": _messages(session.history),
-        "metrics": _aggregate_metrics(session.process_model_calls),
+        "metrics": {
+            "ordinary": _aggregate_metrics(session.process_model_calls),
+            "summary": _aggregate_metrics(session.process_summary_calls, with_elapsed=False),
+        },
     }
 
 
@@ -123,8 +127,13 @@ def _thinking_label(session) -> str:
     return state.current or "off"
 
 
-def _aggregate_metrics(calls) -> dict:
-    """本次进程的累计计量; 任何字段无已知值时为 None (不可得, 不是 0)。"""
+def _aggregate_metrics(calls, *, with_elapsed: bool = True) -> dict:
+    """本次进程的累计计量; 每个累计值带已报告调用数.
+
+    部分调用没有计量时, 总和只覆盖已报告的那几次: 只显示总数会让人把它当成
+    全部调用的用量。字段口径与诊断报告 (known_total / known_calls) 一致,
+    无已知值时为 None (不可得, 不是 0)。
+    """
     records = list(calls)
     result: dict[str, object] = {"calls": len(records)}
     for field in ("input_tokens", "output_tokens", "cache_hit_input_tokens", "cache_miss_input_tokens"):
@@ -133,8 +142,13 @@ def _aggregate_metrics(calls) -> dict:
             for record in records
             if record.metrics is not None and getattr(record.metrics, field) is not None
         ]
-        result[field] = sum(values) if values else None
-    result["elapsed_s"] = round(sum(record.elapsed_s for record in records), 3) if records else None
+        result[field] = {
+            "known_total": sum(values) if values else None,
+            "known_calls": len(values),
+        }
+    result["elapsed_s"] = (
+        round(sum(record.elapsed_s for record in records), 3)
+        if with_elapsed and records else None)
     return result
 
 
@@ -315,17 +329,32 @@ def _system_card(text: str) -> str:
 
 
 def _metrics_card(metrics: dict) -> str:
-    def show(value, suffix: str = "") -> str:
-        return "不可得" if value is None else f"{value}{suffix}"
+    def group(prefix: str, values: dict, *, with_elapsed: bool) -> list[tuple[str, str]]:
+        calls = values["calls"]
 
-    rows = [
-        ("调用次数", show(metrics["calls"])),
-        ("输入 tokens", show(metrics["input_tokens"])),
-        ("输出 tokens", show(metrics["output_tokens"])),
-        ("缓存命中", show(metrics["cache_hit_input_tokens"])),
-        ("缓存未命中", show(metrics["cache_miss_input_tokens"])),
-        ("累计时长", show(metrics["elapsed_s"], " 秒")),
-    ]
+        def counted(field: str) -> str:
+            entry = values[field]
+            total, known = entry["known_total"], entry["known_calls"]
+            if total is None:
+                return "不可得"
+            return f"{total}（{known}/{calls} 次调用有计量）"
+
+        rows = [
+            (f"{prefix}调用次数", str(calls)),
+            (f"{prefix}输入 tokens", counted("input_tokens")),
+            (f"{prefix}输出 tokens", counted("output_tokens")),
+            (f"{prefix}缓存命中", counted("cache_hit_input_tokens")),
+            (f"{prefix}缓存未命中", counted("cache_miss_input_tokens")),
+        ]
+        if with_elapsed:
+            elapsed = values["elapsed_s"]
+            rows.append((f"{prefix}累计时长", "不可得" if elapsed is None else f"{elapsed} 秒"))
+        return rows
+
+    rows = (
+        group("普通", metrics["ordinary"], with_elapsed=True)
+        + group("摘要", metrics["summary"], with_elapsed=False)
+    )
     body = "".join(f"<span><b>{_e(k)}</b> {_e(v)}</span>" for k, v in rows)
     return f'<div class="card"><div class="label">本次进程计量</div><div class="meta">{body}</div></div>'
 

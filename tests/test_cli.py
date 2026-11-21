@@ -942,6 +942,38 @@ def _run_main_with_storage_failure(tmp_path, monkeypatch, method: str):
     return code, err.value
 
 
+def test_close_failure_is_reported_and_keeps_request_result(tmp_path, monkeypatch):
+    """评估 M7: runtime 关闭失败不得被单次 CLI 吞成 0; 请求结果仍完整输出."""
+    import cicada.__main__ as m
+    from cicada.application import open_application as real_open
+
+    async def open_with_broken_stop(config, **kwargs):
+        session = await real_open(config, **kwargs)
+
+        async def boom():
+            raise RuntimeError("runtime stop failed")
+
+        session._app.runtime.stop = boom
+        return session
+
+    script = tmp_path / "s.json"
+    script.write_text(json.dumps([{"text": "done", "stop": True}]), encoding="utf-8")
+    monkeypatch.setattr(m, "open_application", open_with_broken_stop)
+    out, err = _CaptureStream(), _CaptureStream()
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", err)
+    _use_workspace_home(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        sys, "argv",
+        ["cicada", "--workspace", str(tmp_path), "--script", str(script), "任务"],
+    )
+    code = m.main()
+    assert code == 1
+    assert "[run_summary" in out.value  # 请求事实先完整输出, 不被关闭失败吞掉
+    assert "session close failed" in err.value
+    assert "runtime stop failed" in err.value
+
+
 def test_save_failure_exits_one(tmp_path, monkeypatch):
     """begin/commit 两处保存故障注入: 执行期间保存失败退出码 1 (契约 §6)."""
     for method, marker in (

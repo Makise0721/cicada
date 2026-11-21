@@ -528,7 +528,10 @@ async def _run(args: argparse.Namespace, *, user_config_store: UserConfigStore |
         cost_control = prepare_cost_control(args, workspace.expanduser().resolve())
         if getattr(args, 'export_report', None) is not None:
             if args.tui:
-                raise ReportError('--export-report is for single requests; use /export in the TUI')
+                raise ReportError(
+                    '--export-report 仅用于单次请求模式；TUI 的 /export 导出含对话、思考'
+                    '与工具正文的完整会话 HTML，不是诊断报告。需要只含运行事实的报告时，'
+                    '请用单次模式：cicada "任务" --export-report <路径>')
             validate_report_path(workspace.expanduser().resolve() / Path(args.export_report).expanduser())
     except (CostError, ReportError) as exc:
         print(str(exc), file=sys.stderr)
@@ -898,7 +901,10 @@ async def _run(args: argparse.Namespace, *, user_config_store: UserConfigStore |
         if session.view_only_reason is not None:
             # A15: 未证终结活动的恢复仅可查看; CLI 新 prompt 零执行并退出码 3 (契约 §6)
             print(f"[session view-only: {session.view_only_reason}]", file=sys.stderr)
-            await session.aclose()
+            close_error = await session.aclose()
+            if close_error is not None:
+                print(f"[session close failed: {close_error}]", file=sys.stderr)
+                return 1
             return 3
 
     def on_update(update) -> None:
@@ -909,19 +915,29 @@ async def _run(args: argparse.Namespace, *, user_config_store: UserConfigStore |
             return
 
     unsubscribe = session.subscribe(on_update)
+    outcome = None
+    error_code: int | None = None
     try:
         try:
             outcome = await session.execute(args.prompt)
         except ValueError as exc:
             print(f"invalid prompt: {exc}", file=sys.stderr)
-            return 2
+            error_code = 2
         except RuntimeError as exc:
             # 持久路径: 开始记录失败/存储锁存等拒绝; 请求可能已消耗 (退出码 1)
             print(f"{exc}", file=sys.stderr)
-            return 1
+            error_code = 1
     finally:
         unsubscribe()
-        await session.aclose()
+        close_error = await session.aclose()
+    if error_code is not None:
+        # 关闭失败与 TUI 同口径 (ApplicationClosed.error 优先 1); 启动拒绝本身无结果可印
+        if close_error is not None:
+            print(f"[session close failed: {close_error}]", file=sys.stderr)
+            return 1
+        return error_code
+    assert outcome is not None
+    # 请求结果先完整输出; 关闭失败只改退出码, 不吞掉已经发生的请求事实
     print(build_run_summary(outcome.result))
     if outcome.decision is not None:
         print(build_delivery_section(outcome.decision, outcome.view, outcome.evidence, plan))
@@ -943,6 +959,9 @@ async def _run(args: argparse.Namespace, *, user_config_store: UserConfigStore |
         except ReportError as exc:
             print(str(exc), file=sys.stderr)
             return 1
+    if close_error is not None:
+        print(f"[session close failed: {close_error}]", file=sys.stderr)
+        return 1
     return outcome.exit_code
 
 
@@ -1053,7 +1072,7 @@ v1仅适用于DeepSeek官方，输入上界1,100,000；其他实例必须使用�
     parser.add_argument('--cost-limit-cny', help='本次进程费用上界（元），须配 --cost-profile；重启新建额度')
     parser.add_argument('--cost-profile', help='本地价格 JSON（相对 workspace），记录来源、核对日期和模型单价')
     parser.add_argument('--max-model-calls', type=int, help='本次进程真实模型发送次数上限；普通与摘要共用')
-    parser.add_argument('--export-report', metavar='PATH', help='单次请求结束后导出 .md/.json 诊断报告；拒绝覆盖已有文件；TUI 用无参数 /export 导出会话 HTML')
+    parser.add_argument('--export-report', metavar='PATH', help='单次请求结束后导出 .md/.json 诊断报告（仅运行事实，不含对话与工具正文）；拒绝覆盖已有文件；TUI 的 /export 导出的是含对话、思考与工具正文的完整会话 HTML')
     parser.add_argument(
         "--num-ctx", type=int, help="本地窗口上限 (默认 131072)"
     )

@@ -878,11 +878,13 @@ class ConversationView:
                 self.transcript.append_error(str(exc))
                 return True
             opened = '并已在浏览器打开' if result.opened else '；未能自动打开浏览器'
-            self.transcript.append_system(f'会话已导出：{result.path}{opened}')
+            self.transcript.append_system(
+                f'会话已导出（完整记录，含对话、思考与工具正文）：{result.path}{opened}')
             return True
         if command.startswith('/export '):
             self.transcript.append_system(
-                '用法：/export（无参数）；文件名按时间与会话 ID 自动生成'
+                '用法：/export（无参数）；导出含对话、思考与工具正文的完整会话 HTML，'
+                '诊断报告（仅运行事实）请用单次模式的 --export-report'
             )
             return True
         if text.startswith("/name") and (len(text) == 5 or text[5].isspace()):
