@@ -185,6 +185,7 @@ class SessionChanged:
     session_generation: int
     persistence: PersistenceState
     snapshot: RecoverySnapshot
+    restore_warnings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -193,6 +194,7 @@ class SessionManagementResult:
     session_id: str
     session_generation: int
     changed: bool
+    restore_warnings: tuple[str, ...] = ()
 
 
 class SessionManagementError(RuntimeError):

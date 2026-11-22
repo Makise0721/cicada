@@ -568,3 +568,54 @@ async def test_resume_query_cancel_refresh_and_frontend_close_wait_real_worker(t
             await runner
         await session.aclose()
         harness.close()
+
+
+async def test_tui_resume_surfaces_deferred_legacy_restore_repair_warning(tmp_path, monkeypatch):
+    from dataclasses import replace as dc_replace
+    from cicada.application import SessionChanged
+    from cicada.plugins.coding import restore_store
+    from cicada.plugins.session_store import open_session_store
+    from cicada.plugins.session_store.migration import migrate_legacy_session
+
+    root = _repo(tmp_path)
+    runtime = tmp_path / "runtime"
+    session = await open_application(
+        dc_replace(_persistence_config(root, _script(), session_id=None), runtime_dir=runtime)
+    )
+    identity = session._store.recovery_snapshot().identity
+    # 构造旧档：已发布到目标目录，但缺失 before 材料；同时占满配额使修补延后。
+    legacy_store = open_session_store(directory=root / ".cicada" / "sessions", session_id=None, workspace=root)
+    await legacy_store.start_epoch(identity)
+    legacy_id = legacy_store.session_id
+    await legacy_store.aclose()
+    old_points = restore_store.RestoreStore(root)
+    old_points.begin_request("legacy", "epoch", legacy_id)
+    saved = old_points.capture(path="a.txt", op="modify", before=b"base", after=b"changed")
+    old_points.settle(saved, commit_state="committed")
+    old_points.end_request()
+    assert migrate_legacy_session(root, legacy_id, runtime_dir=runtime) is None
+    (runtime / "restore" / "blobs" / saved.before_sha256).unlink()
+    peer_points = restore_store.RestoreStore(root, data_dir=runtime)
+    peer_points.begin_request("peer", "epoch", "peer-session")
+    peer = peer_points.capture(path="other.txt", op="create", before=None, after=b"existing")
+    peer_points.settle(peer, commit_state="committed")
+    peer_points.end_request()
+
+    harness = Harness(session)
+    updates = []
+    unsubscribe = session.subscribe(updates.append)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(restore_store, "BLOB_TOTAL_LIMIT_BYTES", len(b"existingchanged"))
+            result = await session.submit_resume_session(legacy_id).wait()
+        assert result.changed and result.session_id == legacy_id
+        assert any("workspace blob quota" in warning for warning in result.restore_warnings)
+        changed = next(u for u in updates if isinstance(u, SessionChanged))
+        assert changed.restore_warnings == result.restore_warnings
+        assert any("workspace blob quota" in warning for warning in session.restore_warnings)
+        rendered = "\n".join(harness.lines(120))
+        assert "还原材料维护提示" in rendered and "workspace blob quota" in rendered
+    finally:
+        unsubscribe()
+        await session.aclose()
+        harness.close()

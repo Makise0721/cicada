@@ -918,6 +918,7 @@ async def _run(args: argparse.Namespace, *, user_config_store: UserConfigStore |
     unsubscribe = session.subscribe(on_update)
     outcome = None
     error_code: int | None = None
+    cancelled = False
     try:
         try:
             outcome = await session.execute(args.prompt)
@@ -928,9 +929,21 @@ async def _run(args: argparse.Namespace, *, user_config_store: UserConfigStore |
             # 持久路径: 开始记录失败/存储锁存等拒绝; 请求可能已消耗 (退出码 1)
             print(f"{exc}", file=sys.stderr)
             error_code = 1
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
     finally:
         unsubscribe()
         close_error = await session.aclose()
+        if cancelled:
+            if close_error is not None:
+                print(f"[session close failed: {close_error}]", file=sys.stderr)
+            elif getattr(args, 'export_report', None) is not None:
+                try:
+                    destination = session.export_diagnostics(Path(args.export_report))
+                    print(f'[report exported: {destination}]')
+                except ReportError as exc:
+                    print(str(exc), file=sys.stderr)
     if error_code is not None:
         # 关闭失败与 TUI 同口径 (ApplicationClosed.error 优先 1); 启动拒绝本身无结果可印
         if close_error is not None:

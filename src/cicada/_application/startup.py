@@ -224,8 +224,10 @@ async def _open_restore_store(app: App, enabled: bool) -> tuple[RestoreStore | N
     return store, warnings
 
 
-def _open_switch_store(config: ApplicationConfig, session_id: str) -> SQLiteSessionStore:
-    if config.runtime_dir is not None:
+def _open_switch_store(
+    config: ApplicationConfig, session_id: str, *, migrate: bool = True,
+) -> SQLiteSessionStore:
+    if migrate and config.runtime_dir is not None:
         migrate_legacy_session(config.workspace, session_id, runtime_dir=config.runtime_dir)
     return open_session_store(
         directory=_runtime_dir(config) / "sessions", session_id=session_id,
@@ -529,7 +531,13 @@ async def open_application(
                 new_store_factory=lambda: open_session_store(
                     directory=_runtime_dir(config) / "sessions",
                     session_id=None, workspace=config.workspace),
-                resume_store_factory=lambda session_id: _open_switch_store(config, session_id),
+                resume_store_factory=lambda session_id: _open_switch_store(
+                    config, session_id, migrate=False),
+                resume_migrator=(
+                    (lambda session_id: migrate_legacy_session(
+                        config.workspace, session_id, runtime_dir=config.runtime_dir))
+                    if config.runtime_dir is not None else None
+                ),
                 restore_store=restore_store,
                 restore_warnings=restore_warnings,
                 mode_controller=mode_controller,

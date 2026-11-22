@@ -440,7 +440,8 @@ class RestoreStore:
                     pending[first_before] = before
             after_sha = _sha256(after)
             pending[after_sha] = after
-            if not self._fits_material_quota({sha: len(data) for sha, data in pending.items()}):
+            if not self._fits_material_quota({sha: len(data) for sha, data in pending.items()},
+                                             session_id=context.session_id):
                 self._mark_availability(context.session_id, context.point_id, INCOMPLETE)
                 raise RestoreStoreError("restore point blob limit reached; file not modified")
             for data in pending.values():
@@ -528,7 +529,8 @@ class RestoreStore:
                         blobs[after] = desired
                     entries.append(StoredEntry(path, OP_CREATE if before is None else OP_MODIFY,
                                                before, after, len(desired) if desired is not None else 0))
-                if not self._fits_material_quota({sha: len(data) for sha, data in blobs.items()}):
+                if not self._fits_material_quota({sha: len(data) for sha, data in blobs.items()},
+                                                 session_id=context.session_id):
                     raise RestoreStoreError("restore backup exceeds blob quota")
                 for data in blobs.values():
                     self._store_blob(data)
@@ -567,17 +569,22 @@ class RestoreStore:
             self._check_own(target_index)
             raw = source_index.read_bytes()
             source_size = cache(source._blob_size)
+            target_size = cache(self._blob_size)
             if repair:
                 # 按目标已有索引修补。即使源点另缺一份材料，它仍能提供完好的单个 blob。
                 digests = (_legacy_references(raw, lambda _: 0)
                            & _legacy_references(target_index.read_bytes(), lambda _: 0))
             else:
-                digests = _legacy_references(raw, source_size)
+                def combined_size(digest: str) -> int | None:
+                    size = target_size(digest)
+                    return size if size is not None else source_size(digest)
+
+                digests = _legacy_references(raw, combined_size)
             missing: dict[str, int] = {}
             for digest in digests:
                 path = self._blobs_dir() / digest
                 self._check_own(path)
-                if self._blob_size(digest) is not None:
+                if target_size(digest) is not None:
                     continue
                 size = source_size(digest)
                 if size is None:
@@ -740,20 +747,32 @@ class RestoreStore:
                 self._mark_availability(point.session_id, point.point_id, EXPIRED)
             except (OSError, RestoreStoreError) as exc:
                 warnings.append(f"{point.point_id}: {exc}")
-                return  # 标记失败不得回收仍可能可用的材料
+                continue  # 标记失败保留该点引用计数，不得回收仍可能可用的材料
             for sha in point_blobs[point.point_id]:
                 counts[sha] -= 1
                 if counts[sha] == 0:
                     total -= sizes[sha]
         referenced = {sha for sha, count in counts.items() if count > 0}
+        self._delete_unreferenced_blobs(referenced, warnings)
+        for stale in sorted(self._points_dir().glob(".tmp-*")):
+            self._delete_own_file(stale, warnings)
+
+    def _delete_unreferenced_blobs(self, referenced: set[str], warnings: list[str]) -> None:
         for target in sorted(self._blobs_dir().glob("*")):
             if not _is_sha256(target.name) and not target.name.startswith(".tmp-"):
                 continue
             if target.name in referenced:
                 continue
             self._delete_own_file(target, warnings)
-        for stale in sorted(self._points_dir().glob(".tmp-*")):
-            self._delete_own_file(stale, warnings)
+
+    def _index_writable(self, session_id: str) -> bool:
+        path = self._index_path(session_id)
+        try:
+            self._check_own(path)
+            with open(path, "r+b"):
+                return True
+        except (OSError, RestoreStoreError):
+            return False
 
     def _mark_availability(self, session_id: str, point_id: str | None, state: str) -> None:
         if point_id is None:
@@ -790,26 +809,92 @@ class RestoreStore:
         self._check_own(pin)
         return os.fdopen(_lock_file(pin), "rb", buffering=0)
 
-    def _fits_material_quota(self, sizes: dict[str, int]) -> bool:
-        """写入前计入在用材料；索引无法支持回收时，以实际磁盘用量准入。"""
+    def _fits_material_quota(self, sizes: dict[str, int], *,
+                             session_id: str | None = None) -> bool:
+        """写入前计入在用材料；超额时先实际完成可回收逐出，按真实磁盘占用准入。"""
         active = self._active_points()
         point_ids = set(active)
         pinned = set()
-        for session_id in set(active.values()):
-            pinned.update(_indexed_blobs(self._read_index(session_id), point_ids))
+        for active_session in set(active.values()):
+            pinned.update(_indexed_blobs(self._read_index(active_session), point_ids))
         pinned_bytes = sum(self._blob_size(sha) or 0 for sha in pinned - sizes.keys())
         if sum(sizes.values()) + pinned_bytes > BLOB_TOTAL_LIMIT_BYTES:
             return False
         if sum((self._stored_blob_sizes() | sizes).values()) <= BLOB_TOTAL_LIMIT_BYTES:
             return True
-        for path in self._points_dir().glob("*.jsonl"):
+        if session_id is not None:
+            target_index = self._index_path(session_id)
+            self._check_own(target_index)
+            if target_index.exists() and not self._index_writable(session_id):
+                raise RestoreStoreError(f"cannot append the restore index {target_index}")
+        return self._reclaim_for_quota(sizes, active)
+
+    def _reclaim_for_quota(self, sizes: dict[str, int], active: dict[str, str]) -> bool:
+        """超额写入前实际回收空间；无法完成逐出时保留既有材料并返回 False。"""
+        retained: list[StoredPoint] = []
+        fallback_blobs: dict[str, set[str]] = {}
+        self._check_own(self._points_dir())
+        self._check_own(self._blobs_dir())
+        active_ids = set(active)
+        active_blobs: set[str] = set()
+        for path in sorted(self._points_dir().glob("*.jsonl")):
             try:
-                self._read_index(path.stem)
+                rows = self._read_index(path.stem)
             except (OSError, RestoreStoreError):
                 return False  # 回收也会保留这些材料，不能预支可回收空间。
             if path.stem in self._torn_tails:
                 return False
-        return True
+            if active_ids:
+                active_blobs.update(_indexed_blobs(rows, active_ids))
+            retained.extend(
+                point for point in _points_from_rows(
+                    rows, self._blob_size, fallback_blobs=fallback_blobs)
+                if point.availability != EXPIRED
+            )
+        retained.sort(key=lambda point: (point.created_at, point.point_id))
+        counts = dict.fromkeys(active_blobs | sizes.keys(), 1)
+        point_blobs = {
+            point.point_id: _point_blobs(point).union(fallback_blobs.get(point.point_id, ()))
+            for point in retained
+        }
+        for point in retained:
+            for sha in point_blobs[point.point_id]:
+                counts[sha] = counts.get(sha, 0) + 1
+        # 先清理已无引用的材料；若空间已足够则不动任何有效还原点。
+        self._delete_unreferenced_blobs({sha for sha, count in counts.items() if count > 0},
+                                        self._warnings)
+        disk_and_new = self._stored_blob_sizes() | sizes
+        total = sum(disk_and_new.values())
+        if total <= BLOB_TOTAL_LIMIT_BYTES:
+            return True
+        # 逐出前先核对可写会话足以腾出空间，避免部分逐出后仍超额拒绝。
+        writable = cache(self._index_writable)
+        sim_counts = dict(counts)
+        sim_total = total
+        to_evict: list[StoredPoint] = []
+        for point in retained:
+            if sim_total <= BLOB_TOTAL_LIMIT_BYTES:
+                break
+            if point.point_id in active_ids or not writable(point.session_id):
+                continue
+            to_evict.append(point)
+            for sha in point_blobs[point.point_id]:
+                sim_counts[sha] -= 1
+                if sim_counts[sha] == 0:
+                    sim_total -= disk_and_new.get(sha, 0)
+        if sim_total > BLOB_TOTAL_LIMIT_BYTES:
+            return False
+        for point in to_evict:
+            try:
+                self._mark_availability(point.session_id, point.point_id, EXPIRED)
+            except (OSError, RestoreStoreError) as exc:
+                self._warnings.append(f"{point.point_id}: {exc}")
+                break  # 标记失败保留该点材料，改按实际磁盘占用重判。
+            for sha in point_blobs[point.point_id]:
+                counts[sha] -= 1
+        self._delete_unreferenced_blobs({sha for sha, count in counts.items() if count > 0},
+                                        self._warnings)
+        return sum((self._stored_blob_sizes() | sizes).values()) <= BLOB_TOTAL_LIMIT_BYTES
 
     def _stored_blob_sizes(self) -> dict[str, int]:
         with os.scandir(self._blobs_dir()) as blobs:

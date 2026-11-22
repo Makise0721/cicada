@@ -480,6 +480,58 @@ def test_torn_index_keeps_existing_blobs_and_bounds_other_captures(tmp_path, mon
         assert store.read_blob(existing.after_sha256) == b"12345"
 
 
+def test_readonly_index_prevents_quota_overflow_and_preserves_materials(tmp_path, monkeypatch):
+    """索引只读导致无法追加逐出记录时，保留既有材料并在超额时持续拒绝新捕获。"""
+    ws, store = make(tmp_path)
+    store.begin_request("old", "epoch", "old-session")
+    existing = store.capture(path="a.txt", op="create", before=None, after=b"12345")
+    store.settle(existing, commit_state="committed")
+    store.end_request()
+    readonly_index = store._index_path("old-session")
+    os.chmod(readonly_index, stat.S_IREAD)
+    monkeypatch.setattr(restore_store, "BLOB_TOTAL_LIMIT_BYTES", 10)
+    peer = RestoreStore(ws.root)
+    try:
+        for index, payload in enumerate((b"123456789", b"abcdefghi", b"ABCDEFGHI")):
+            peer.begin_request(f"over-{index}", "epoch", "peer-session")
+            try:
+                with pytest.raises(restore_store.RestoreStoreError, match="blob limit"):
+                    peer.capture(path="b.txt", op="create", before=None, after=payload)
+            finally:
+                peer.end_request()
+            assert sum(path.stat().st_size for path in store._blobs_dir().iterdir()) == 5
+            assert store.read_points("old-session")[0].availability == AVAILABLE
+            assert store.read_blob(existing.after_sha256) == b"12345"
+
+        # 恰好填满配额允许写入；随后超额（即使逐出可写点仍放不下）不得误逐出可写点。
+        peer.begin_request("fit-5", "epoch", "peer-session")
+        fitted = peer.capture(path="c.txt", op="create", before=None, after=b"abcde")
+        peer.settle(fitted, commit_state="committed")
+        peer.end_request()
+        assert sum(path.stat().st_size for path in store._blobs_dir().iterdir()) == 10
+
+        peer.begin_request("still-over", "epoch", "peer-session")
+        try:
+            with pytest.raises(restore_store.RestoreStoreError, match="blob limit"):
+                peer.capture(path="d.txt", op="create", before=None, after=b"123456789")
+        finally:
+            peer.end_request()
+        assert sum(path.stat().st_size for path in store._blobs_dir().iterdir()) == 10
+        assert peer.read_points("peer-session")[0].availability == AVAILABLE
+
+        # 逐出可写点足以腾出空间时，保留只读点并接受新捕获。
+        peer.begin_request("fit-4", "epoch", "peer-session")
+        smaller = peer.capture(path="e.txt", op="create", before=None, after=b"wxyz")
+        peer.settle(smaller, commit_state="committed")
+        peer.end_request()
+        assert sum(path.stat().st_size for path in store._blobs_dir().iterdir()) == 9
+        assert store.read_points("old-session")[0].availability == AVAILABLE
+        assert store.read_blob(existing.after_sha256) == b"12345"
+        assert peer.read_blob(smaller.after_sha256) == b"wxyz"
+    finally:
+        os.chmod(readonly_index, stat.S_IWRITE | stat.S_IREAD)
+
+
 async def test_index_tail_without_newline_does_not_swallow_next_capture(tmp_path):
     """崩溃留下缺尾换行的半行时, 下一次捕获的预行仍必须可读 (C2 的落盘证据)."""
     ws, store = make(tmp_path)

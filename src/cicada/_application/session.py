@@ -297,6 +297,7 @@ class ApplicationSession:
         catalog_reader: SessionCatalogPort | None = None,
         new_store_factory: Callable[[], SessionStorePort] | None = None,
         resume_store_factory: Callable[[str], SessionStorePort] | None = None,
+        resume_migrator: Callable[[str], str | None] | None = None,
         restore_store: RestoreStore | None = None,
         restore_warnings: tuple[str, ...] = (),
         mode_controller: ExecutionModeController | None = None,
@@ -356,6 +357,7 @@ class ApplicationSession:
                 lambda: self._store.session_id if self._store is not None else transient_session_id)
         self._new_store_factory = new_store_factory
         self._resume_store_factory = resume_store_factory
+        self._resume_migrator = resume_migrator
         # 请求级快照与撤回 01: 捕获汇 (仅持久会话 + restore_capture 开启时非 None);
         # None 时 begin/note_commit/end 三处接线全部短路, 行为与既有逐位一致
         self._restore_store = restore_store
@@ -966,9 +968,14 @@ class ApplicationSession:
             if operation == "resume" and session_id == source.session_id:
                 return SessionManagementResult("resume", source.session_id, generation, False)
             # 线程结果属于本受拥有任务；重复取消先取得资源，再登记并清理。
-            opening = (asyncio.to_thread(self._new_store_factory) if operation == "new" else
-                       asyncio.to_thread(self._resume_store_factory, session_id))
-            target = await self._settle_session_work(opening, token)
+            def _open_target() -> tuple[SessionStorePort, tuple[str, ...]]:
+                if operation == "new":
+                    return self._new_store_factory(), ()
+                warning = self._resume_migrator(session_id) if self._resume_migrator is not None else None
+                return self._resume_store_factory(session_id), ((warning,) if warning is not None else ())
+
+            target, switch_warnings = await self._settle_session_work(
+                asyncio.to_thread(_open_target), token)
             route.retain(target)
             token.throw_if_cancelled()
             if self._closing:
@@ -1045,15 +1052,21 @@ class ApplicationSession:
             self._context_projection.adopt(blocks)
             if self._budget_policy is not None:
                 self._budget_policy.invalidate()
+            if switch_warnings:
+                self._restore_warnings += switch_warnings
             self._session_generation += 1
-            self._notify(SessionChanged(self.session_generation, self.persistence, snapshot))
+            self._notify(SessionChanged(
+                self.session_generation, self.persistence, snapshot,
+                restore_warnings=switch_warnings))
             try:
                 await settle(route.release(retired))
             except BaseException as exc:
                 self._session_cleanup_failed = str(exc)
                 raise SessionManagementError("cleanup-failed", "目标会话已生效，旧档关闭失败：" + str(exc),
                                              published=True) from exc
-            return SessionManagementResult(operation, target.session_id, self.session_generation, True)
+            return SessionManagementResult(
+                operation, target.session_id, self.session_generation, True,
+                restore_warnings=switch_warnings)
         except (asyncio.CancelledError, SessionManagementError):
             raise
         except Exception as exc:

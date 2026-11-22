@@ -326,6 +326,8 @@ class ConversationView:
                 namespace=f"restored:{update.session_generation}")
             if self._session.view_only_reason:
                 self.transcript.append_system("恢复为查看状态（新请求被拒绝）：" + self._session.view_only_reason)
+            for warning in update.restore_warnings:
+                self.transcript.append_system("还原材料维护提示：" + warning)
             if self.on_session_changed is not None:
                 self.on_session_changed()
         elif isinstance(update, ApprovalRequested):

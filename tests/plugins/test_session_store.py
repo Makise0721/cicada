@@ -191,6 +191,34 @@ async def test_legacy_migration_protects_restore_material_and_repairs_published_
     assert old_points.read_blob(saved.before_sha256) == b"base"
 
 
+async def test_legacy_migration_first_run_recovers_split_point_materials(tmp_path):
+    """两端合计具备索引引用的全部有效材料时，首次迁移成功后即可读取并使用该还原点。"""
+    from cicada.plugins.coding import restore_store
+    from cicada.plugins.session_store import migration
+
+    workspace = tmp_path / "ws"
+    legacy = workspace / ".cicada" / "sessions"
+    source = open_session_store(directory=legacy, session_id=None, workspace=workspace)
+    session_id = source.session_id
+    await source.aclose()
+    old_points = restore_store.RestoreStore(workspace)
+    old_points.begin_request("legacy", "epoch", session_id)
+    saved = old_points.capture(path="a.txt", op="modify", before=b"base", after=b"changed")
+    old_points.settle(saved, commit_state="committed")
+    old_points.end_request()
+
+    runtime = tmp_path / "runtime"
+    target_points = restore_store.RestoreStore(workspace, data_dir=runtime)
+    target_points._store_blob(b"base")  # before 已在目标存储中
+    (workspace / ".cicada" / "restore" / "blobs" / saved.before_sha256).unlink()  # 旧档只剩 after
+
+    assert migration.migrate_legacy_session(workspace, session_id, runtime_dir=runtime) is None
+    point = target_points.read_points(session_id)[0]
+    assert point.availability == restore_store.AVAILABLE
+    assert target_points.read_blob(saved.before_sha256) == b"base"
+    assert target_points.read_blob(saved.after_sha256) == b"changed"
+
+
 def _identity(**overrides) -> StoredIdentity:
     fields = dict(
         provider="fake", model="fake", base_url=None, think=None,

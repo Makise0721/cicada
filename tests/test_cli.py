@@ -1533,3 +1533,70 @@ def test_cli_fills_budget_from_archive_num_ctx(tmp_path, monkeypatch):
     assert budget is not None
     assert budget.num_ctx == 100000
     assert budget.num_predict == 32768
+
+
+async def test_cli_export_report_still_writes_on_cancellation_after_clean_close(tmp_path, monkeypatch):
+    """请求取消且会话可靠关闭后，--export-report 仍写出诊断报告并保留取消结果。"""
+    import asyncio
+    from types import SimpleNamespace
+    import pytest
+    import cicada.__main__ as m
+    from test_application import SlowRefreshService
+    from tests.support.app import repo
+
+    workspace = repo(tmp_path)
+    script = tmp_path / "s.json"
+    script.write_text(json.dumps([{"text": "done", "stop": True}]), encoding="utf-8")
+    real_open = m.open_application
+    entered = asyncio.Event()
+
+    async def open_with_broken_cleanup(config, **kwargs):
+        session = await real_open(config, **kwargs)
+
+        class BrokenCleanup(SlowRefreshService):
+            async def finalize_current(self, cancel):
+                entered.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    raise RuntimeError("injected cli cleanup error")
+
+        session._service = BrokenCleanup(session._service, delay=0.0)
+        return session
+
+    monkeypatch.setattr(m, "open_application", open_with_broken_cleanup)
+    _use_workspace_home(monkeypatch, tmp_path)
+    out, err = _CaptureStream(), _CaptureStream()
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", err)
+    args = SimpleNamespace(
+        workspace=str(workspace), script=str(script), provider=None, model=None,
+        base_url=None, think=None, reasoning_effort=None, num_ctx=None,
+        max_output_tokens=None, max_request_bytes=None, max_turns=None,
+        instructions_file=None, no_auto_instructions=True, skills_dir=None,
+        no_auto_skills=True, skill=None,
+        check_command=["Write-Output ok"], check_timeout=5.0,
+        no_restore_capture=False, read_only=False, approval=False, tui=False,
+        save_session=False, resume=None, resume_with_current_config=False,
+        list_sessions=False, list_cursor=None, cost_limit_cny=None,
+        max_model_calls=None, cost_profile=None, export_report="cancel-report.json",
+        prompt="取消任务",
+    )
+    run_task = asyncio.create_task(m._run(args))
+    wait_entered = asyncio.create_task(entered.wait())
+    done, _ = await asyncio.wait({run_task, wait_entered}, timeout=5, return_when=asyncio.FIRST_COMPLETED)
+    if run_task in done:
+        wait_entered.cancel()
+        raise AssertionError(f"CLI exited before finalization: rc={run_task.result()!r} stderr={err.value!r}")
+    assert wait_entered in done
+    run_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run_task
+    report_path = workspace / "cancel-report.json"
+    assert report_path.is_file(), err.value
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    (fault,) = report["finalization_cleanup_errors"]
+    assert fault["error_type"] == "RuntimeError"
+    assert fault["function"] == "finalize_current"
+    assert "injected cli cleanup error" not in report_path.read_text(encoding="utf-8")
+    assert "[report exported:" in out.value
