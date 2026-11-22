@@ -25,7 +25,7 @@ def _metrics(calls) -> dict:
 
 
 def build_report(*, config, persistence, generation: int, outcome, request_model: str | None, model_identity,
-                 ordinary_calls, summary_calls, cost, restored_receipts) -> dict:
+                 ordinary_calls, summary_calls, cost, restored_receipts, finalization_cleanup_errors) -> dict:
     """白名单字段序列化；不递归导出模型、异常、消息或工具对象。"""
     try:
         cicada_version = version('cicada')
@@ -83,6 +83,7 @@ def build_report(*, config, persistence, generation: int, outcome, request_model
             'context_budget': asdict(config.budget) if config.budget is not None else None,
         },
         'latest_request': latest,
+        'finalization_cleanup_errors': [record.copy() for record in finalization_cleanup_errors],
         'current_process_metrics': {'ordinary': _metrics(ordinary_calls), 'summary': _metrics(summary_calls)},
         'cost': asdict(cost) if cost is not None else None,
         'historical_receipt_count': len(restored_receipts),

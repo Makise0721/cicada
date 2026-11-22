@@ -455,6 +455,31 @@ def test_torn_trailing_index_row_is_recovered_and_repaired(tmp_path):
     assert not orphan.exists()
 
 
+def test_torn_index_keeps_existing_blobs_and_bounds_other_captures(tmp_path, monkeypatch):
+    ws, store = make(tmp_path)
+    store.begin_request("old", "epoch", "old-session")
+    existing = store.capture(path="a.txt", op="create", before=None, after=b"12345")
+    store.settle(existing, commit_state="committed")
+    store.end_request()
+    with store._index_path("old-session").open("ab") as handle:
+        handle.write(b'{"version":1')
+    monkeypatch.setattr(restore_store, "BLOB_TOTAL_LIMIT_BYTES", 10)
+    peer = RestoreStore(ws.root)
+    for request_id, data in (("fits", b"abcde"), ("refused", b"abc"), ("also-refused", b"def")):
+        peer.begin_request(request_id, "epoch", "peer-session")
+        try:
+            if request_id == "fits":
+                ticket = peer.capture(path="b.txt", op="create", before=None, after=data)
+                peer.settle(ticket, commit_state="committed")
+            else:
+                with pytest.raises(restore_store.RestoreStoreError, match="blob limit"):
+                    peer.capture(path="b.txt", op="create", before=None, after=data)
+        finally:
+            peer.end_request()
+        assert sum(path.stat().st_size for path in store._blobs_dir().iterdir()) == 10
+        assert store.read_blob(existing.after_sha256) == b"12345"
+
+
 async def test_index_tail_without_newline_does_not_swallow_next_capture(tmp_path):
     """崩溃留下缺尾换行的半行时, 下一次捕获的预行仍必须可读 (C2 的落盘证据)."""
     ws, store = make(tmp_path)

@@ -6,6 +6,7 @@ import ctypes
 import hashlib
 import time
 import uuid
+from contextlib import ExitStack
 from ctypes import wintypes
 
 from cicada.core.cancel import CancelToken
@@ -72,7 +73,7 @@ class RewindRestorer:
         self._created = time.monotonic()
         return self.plan
 
-    def execute(self, plan_id: str, cancel: CancelToken) -> RewindRestoreResult:
+    def execute(self, plan_id: str, cancel: CancelToken, lifetime: ExitStack) -> RewindRestoreResult:
         plan = self.plan
         self.plan = None  # 单次确认权，失败或取消也必须重新计划。
         if plan is None or plan.plan_id != plan_id:
@@ -96,8 +97,8 @@ class RewindRestorer:
                     raise RestoreStoreError("restore backup exceeds blob quota")
                 materials.append((item.relative_path, current, desired))
             cancel.throw_if_cancelled()
-            backup = self.reader.store.backup_restore(self.reader.session_id, self.reader.epoch_id,
-                                                     point.point_id, tuple(materials))
+            backup = lifetime.enter_context(self.reader.store.backup_restore(
+                self.reader.session_id, self.reader.epoch_id, point.point_id, tuple(materials)))
         except RewindError:
             raise
         except (OSError, WorkspaceError, native.UnsupportedTargetError, RestoreStoreError):

@@ -7,6 +7,9 @@ import hashlib
 import math
 import time
 import uuid
+from collections import deque
+from contextlib import ExitStack
+from contextvars import copy_context
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Literal
@@ -151,12 +154,6 @@ CLOSE_TASK_OWNERS = ("catalog", "login", "review", "rewind")
 
 
 _UNDEAD_GRACE_S = 2.0
-
-
-def _retrieve_task_result(task: asyncio.Task) -> None:
-    """隔离任务的终局无人消费; 取回异常, 避免 Task exception was never retrieved."""
-    if not task.cancelled():
-        task.exception()
 
 
 def _sha256_file(path: Path) -> str:
@@ -322,7 +319,7 @@ class ApplicationSession:
         self._file_queries: dict[asyncio.Task, CancelToken] = {}
         self._rewind_reader: RewindReader | None = None
         self._rewind_restorer: RewindRestorer | None = None
-        self._rewind_task: asyncio.Task | None = None
+        self._rewind_task: asyncio.Future | None = None
         self._rewind_token: CancelToken | None = None
         self._review_id: str | None = None
         self._review_snapshot: ReviewSnapshot | None = None
@@ -421,6 +418,7 @@ class ApplicationSession:
         self._close_latch = asyncio.Event()  # 锁存置位: 收尾等待据此收缩截止时间
         self._close_problems: list[str] = []
         self._undead_tasks: list[asyncio.Task] = []
+        self._finalization_cleanup_errors: deque[dict] = deque(maxlen=32)
         self._unsubscribe_core = app.agent.subscribe(self._on_core_event)
 
     # --- 只读快照 ------------------------------------------------------------------
@@ -489,13 +487,19 @@ class ApplicationSession:
 
     async def execute_rewind_restore(self, plan_id: str) -> RewindRestoreResult:
         restorer = self._admit_rewind_write()
-        return await self._rewind_io(lambda token: restorer.execute(plan_id, token),
-                                     completed=self._rewind_restore_completed)
+        backup_lifetime = ExitStack()
 
-    def _rewind_restore_completed(self, result: RewindRestoreResult) -> None:
-        workspace = self._app.runtime.capability("coding.workspace")
-        workspace.files.invalidate_read_basis(r.relative_path for r in result.files)
-        self._notify(RewindRestoreCompleted(result))
+        def publish(done: asyncio.Future) -> None:
+            # 由工作任务的终局释放备份保护，等待者取消也能发布已发生的还原事实。
+            with backup_lifetime:
+                if not done.cancelled() and done.exception() is None:
+                    result = done.result()
+                    restorer.reader.workspace.files.invalidate_read_basis(r.relative_path for r in result.files)
+                    if not self._closed:
+                        self._notify(RewindRestoreCompleted(result))
+
+        return await self._rewind_io(lambda token: restorer.execute(plan_id, token, backup_lifetime),
+                                     settled=publish)
 
     def _require_rewind(self) -> RewindReader:
         if not self.rewind_active or self._rewind_reader is None or self._closing:
@@ -504,16 +508,15 @@ class ApplicationSession:
             raise RewindError("busy", "还原点读取尚未结束。")
         return self._rewind_reader
 
-    async def _rewind_io(self, operation, *, completed=None):
+    async def _rewind_io(self, operation, *, settled=None):
         reader = self._rewind_reader
         token = CancelToken()
-        task = asyncio.create_task(asyncio.to_thread(operation, token))
+        # 事件循环关停会取消 Task 包装器，但执行器 Future 仍由实际线程终局驱动。
+        loop = asyncio.get_running_loop()
+        task = loop.run_in_executor(None, copy_context().run, operation, token)
         self._rewind_task, self._rewind_token = task, token
-        if completed is not None:
-            def publish(done):
-                if not done.cancelled() and done.exception() is None:
-                    completed(done.result())
-            task.add_done_callback(publish)
+        if settled is not None:
+            task.add_done_callback(settled)
         task.add_done_callback(self._rewind_io_settled)
         try:
             result = await asyncio.wait_for(asyncio.shield(task), REWIND_TIMEOUT_S)
@@ -529,7 +532,7 @@ class ApplicationSession:
         except (OSError, RestoreStoreError):
             raise RewindError("unavailable", "还原点数据不可读或已损坏。") from None
 
-    def _rewind_io_settled(self, task: asyncio.Task) -> None:
+    def _rewind_io_settled(self, task: asyncio.Future) -> None:
         if not task.cancelled():
             task.exception()
         if self._rewind_task is task:
@@ -1160,7 +1163,8 @@ class ApplicationSession:
             request_model=self._last_request_model,
             model_identity=self._model_route.binding.identity if self._model_route is not None else None,
             ordinary_calls=self.process_model_calls,
-            summary_calls=self.process_summary_calls, cost=self.cost, restored_receipts=self.restored_receipts)
+            summary_calls=self.process_summary_calls, cost=self.cost, restored_receipts=self.restored_receipts,
+            finalization_cleanup_errors=self._finalization_cleanup_errors)
 
     def export_diagnostics(self, path: Path) -> Path:
         """空闲或可靠关闭后同步写一次有界元数据，不建后台生产者。"""
@@ -1849,6 +1853,8 @@ class ApplicationSession:
         assert self._service is not None and self._policy is not None
         service, policy = self._service, self._policy
         token = CancelToken()
+        session_id = self._store.session_id if self._store is not None else None
+        request_id = self._request_id
 
         async def work() -> tuple[float, VerificationView, ChangeEvidence, DeliveryDecision]:
             # 末次工具结果 (含最后一轮 check/powershell 错误) 先锁存, 再取最终视图与证据
@@ -1858,7 +1864,20 @@ class ApplicationSession:
             decision = decide_delivery(result, view, evidence, verify_receipt_artifacts(view))
             return time.monotonic(), view, evidence, decision
 
-        async def _quarantine() -> None:
+        def record_cleanup_error(task: asyncio.Task) -> None:
+            if task.cancelled() or (error := task.exception()) is None:
+                return
+            fault = {"session_id": session_id, "request_id": request_id, "run_id": result.run_id,
+                     "error_type": type(error).__name__}
+            traceback = error.__traceback__
+            if traceback is not None:
+                while traceback.tb_next is not None:
+                    traceback = traceback.tb_next
+                code = traceback.tb_frame.f_code
+                fault.update(file=Path(code.co_filename).name, function=code.co_name, line=traceback.tb_lineno)
+            self._finalization_cleanup_errors.append(fault)
+
+        async def _quarantine(*, report_finished_error: bool = False) -> None:
             """取消收尾工作; 任务立即进入隔离列表, 直到终结才移除.
 
             同步 IO 不可被 cancel 打断, 隔离任务在请求终局后仍可能运行; 会话持续
@@ -1868,11 +1887,12 @@ class ApplicationSession:
             token.cancel()
             task.cancel()
             if task.done():
-                _retrieve_task_result(task)
+                if report_finished_error:
+                    record_cleanup_error(task)
                 return
             if task not in self._undead_tasks:
                 self._undead_tasks.append(task)
-                task.add_done_callback(_retrieve_task_result)
+                task.add_done_callback(record_cleanup_error)
             await asyncio.wait([task], timeout=_UNDEAD_GRACE_S)
             if task.done():
                 self._undead_tasks = [item for item in self._undead_tasks if item is not task]
@@ -1897,10 +1917,10 @@ class ApplicationSession:
                 if completed_at <= self._effective_deadline(base_deadline):
                     return view, evidence, decision
                 completed_late = True
-        except BaseException:
+        except BaseException as exc:
             # 外层取消/异常 (含 task.result() 抛出的): 收尾任务不得成为无人
             # 持有的后台任务, 必须先隔离再让异常继续传播。
-            await _quarantine()
+            await _quarantine(report_finished_error=isinstance(exc, asyncio.CancelledError))
             raise
         finally:
             latch.cancel()

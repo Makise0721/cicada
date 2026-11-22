@@ -136,11 +136,12 @@ async def _read_saved_identity(workspace: Path, session_id: str) -> StoredIdenti
     """恢复前的存档身份预读; 失败返回 None (错误消息已打印, 调用方退出码 2).
 
     省略参数的继承需要存档值才能构造模型插件; 顺带把格式/workspace 校验提前到
-    模型插件构造与可达性探测之前 (契约 §1 次序)。预读不迁移存档;
-    写租约与原子迁移由 open_application 完成。
+    模型插件构造与可达性探测之前 (契约 §1 次序)。显式恢复旧档时先完成迁移。
     """
     try:
-        migrate_legacy_session(workspace, session_id)
+        repair_warning = migrate_legacy_session(workspace, session_id)
+        if repair_warning is not None:
+            print(f"[restore maintenance: {repair_warning}]", file=sys.stderr)
         identity = read_session_identity(
             directory=session_directory(workspace),
             session_id=session_id,

@@ -13,6 +13,7 @@ from cicada.application import RewindRestoreCompleted, open_application
 from cicada.core.cancel import CancelToken
 from cicada.plugins.coding.rewind_restore import RewindRestorer
 from cicada.plugins.coding import file_commit_windows as native
+from cicada.plugins.coding import restore_store
 from cicada.restore_points import RewindError
 from cicada.ui.conversation_view import build
 from test_persistence_application import _config
@@ -79,6 +80,65 @@ async def test_native_restore_confirmation_undo_and_receipt_freshness(tmp_path):
         assert (root / "new.txt").read_bytes() == b"new"
     finally:
         view.close()
+        session.cancel_rewind()
+        await session.aclose()
+
+
+async def test_restore_backup_is_usable_after_peer_capture_under_quota_pressure(tmp_path, monkeypatch):
+    root = repo(tmp_path)
+    base = (root / "sample.py").read_bytes()
+    session = await open_application(_config(root, edits(), session_id=None))
+    try:
+        await session.execute("modify and create")
+        external = b"external version before restore"
+        (root / "sample.py").write_bytes(external)
+        listing = await session.open_rewind()
+        plan = await session.plan_rewind_restore(listing.points[0].point_id)
+        peer = restore_store.RestoreStore(root)
+        monkeypatch.setattr(restore_store, "BLOB_TOTAL_LIMIT_BYTES", len(base) + len(external) + len(b"new"))
+        original = RewindRestorer._publish
+        pressure_attempts = []
+
+        def apply_pressure(phase):
+            pressure_attempts.append(phase)
+            peer.begin_request(phase, "epoch", "another-session")
+            try:
+                try:
+                    ticket = peer.capture(path="peer.txt", op="create", before=None, after=b"peer")
+                except restore_store.RestoreStoreError as exc:
+                    assert "blob limit" in str(exc)
+                else:
+                    peer.settle(ticket, commit_state="committed")
+            finally:
+                peer.end_request()
+
+        def publish(restorer, path, *args):
+            if path == "sample.py":
+                apply_pressure("worker")
+            return original(restorer, path, *args)
+
+        def completed(update):
+            if isinstance(update, RewindRestoreCompleted):
+                apply_pressure("application")
+
+        unsubscribe = session.subscribe(completed)
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(RewindRestorer, "_publish", publish)
+                result = await session.execute_rewind_restore(plan.plan_id)
+        finally:
+            unsubscribe()
+        assert pressure_attempts == ["worker", "application"]
+        assert not session.observer_errors
+        assert {item.state for item in result.files} == {"restored", "deleted"}
+        session.cancel_rewind()
+        await session.open_rewind()
+        plan = await session.plan_rewind_restore(result.backup_point_id)
+        undo = await session.execute_rewind_restore(plan.plan_id)
+        assert all(item.state == "restored" for item in undo.files)
+        assert (root / "sample.py").read_bytes() == external
+        assert (root / "new.txt").read_bytes() == b"new"
+    finally:
         session.cancel_rewind()
         await session.aclose()
 

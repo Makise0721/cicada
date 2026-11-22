@@ -123,6 +123,74 @@ async def test_legacy_migration_retry_refreshes_restore_index(tmp_path, monkeypa
     assert (legacy / f"{session_id}.sqlite3").read_bytes() == source_bytes
 
 
+async def test_legacy_migration_protects_restore_material_and_repairs_published_copy(tmp_path, monkeypatch):
+    from cicada.plugins.coding import restore_store
+    from cicada.plugins.session_store import migration
+
+    workspace = tmp_path / "ws"
+    legacy = workspace / ".cicada" / "sessions"
+    source = open_session_store(directory=legacy, session_id=None, workspace=workspace)
+    session_id = source.session_id
+    await source.aclose()
+    old_points = restore_store.RestoreStore(workspace)
+    old_points.begin_request("legacy", "epoch", session_id)
+    saved = old_points.capture(path="a.txt", op="modify", before=b"base", after=b"changed")
+    old_points.settle(saved, commit_state="committed")
+    old_points.end_request()
+    runtime = tmp_path / "runtime"
+    target_points = restore_store.RestoreStore(workspace, data_dir=runtime)
+    index = runtime / "restore" / "points" / f"{session_id}.jsonl"
+    target_points.begin_request("peer", "epoch", "peer-session")
+    peer = target_points.capture(path="other.txt", op="create", before=None, after=b"existing")
+    target_points.settle(peer, commit_state="committed")
+    target_points.end_request()
+    with monkeypatch.context() as patch:
+        patch.setattr(restore_store, "BLOB_TOTAL_LIMIT_BYTES", len(b"basechanged"))
+        with pytest.raises(StorageUnavailableError, match="workspace blob quota"):
+            migration.migrate_legacy_session(workspace, session_id, runtime_dir=runtime)
+    assert not index.exists()
+    assert target_points.read_blob(peer.after_sha256) == b"existing"
+    original_replace = migration.os.replace
+    attempts = []
+
+    def replace(source_path, destination_path):
+        if Path(destination_path) == index:
+            # 另一存储实例在新材料就位、索引尚未发布时尝试清理。
+            attempts.append(target_points.maintenance())
+        return original_replace(source_path, destination_path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(restore_store, "WORKSPACE_LOCK_TIMEOUT_S", 0)
+        patch.setattr(migration.os, "replace", replace)
+        migration.migrate_legacy_session(workspace, session_id, runtime_dir=runtime)
+    assert attempts
+    assert target_points.read_points(session_id)[0].availability == restore_store.AVAILABLE
+    assert target_points.read_blob(saved.before_sha256) == b"base"
+
+    # 旧实现在数据库发布后留下缺失的 blob。恢复它时保留目标后续的归档和索引。
+    target_points.begin_request("continued", "epoch", session_id)
+    newer = target_points.capture(path="b.txt", op="create", before=None, after=b"newer")
+    target_points.settle(newer, commit_state="committed")
+    target_points.end_request()
+    existing_index = index.read_bytes()
+    destination = runtime / "sessions" / f"{session_id}.sqlite3"
+    with sqlite3.connect(destination) as connection:
+        connection.execute("UPDATE session SET user_name = 'continued at destination'")
+    destination_bytes = destination.read_bytes()
+    (runtime / "restore" / "blobs" / saved.before_sha256).unlink()
+    with monkeypatch.context() as patch:
+        patch.setattr(restore_store, "BLOB_TOTAL_LIMIT_BYTES", len(b"existingchangednewer"))
+        warning = migration.migrate_legacy_session(workspace, session_id, runtime_dir=runtime)
+        assert warning is not None and "workspace blob quota" in warning
+        assert target_points.read_blob(peer.after_sha256) == b"existing"
+    assert migration.migrate_legacy_session(workspace, session_id, runtime_dir=runtime) is None
+    assert destination.read_bytes() == destination_bytes
+    assert index.read_bytes() == existing_index
+    assert target_points.read_blob(saved.before_sha256) == b"base"
+    assert target_points.read_blob(newer.after_sha256) == b"newer"
+    assert old_points.read_blob(saved.before_sha256) == b"base"
+
+
 def _identity(**overrides) -> StoredIdentity:
     fields = dict(
         provider="fake", model="fake", base_url=None, think=None,

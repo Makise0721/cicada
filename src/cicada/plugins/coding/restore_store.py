@@ -24,6 +24,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from functools import cache
 from pathlib import Path
 from typing import BinaryIO
 
@@ -384,9 +385,9 @@ class RestoreStore:
                     self._pending_markers.setdefault(context.session_id, []).append(marker)
                 self._warnings.append(f"restore close deferred: {exc}")
 
-    def _maintain_retention(self, *, protected: str | None = None) -> None:
+    def _maintain_retention(self) -> None:
         try:
-            self._enforce_retention(self._warnings, protected=protected)
+            self._enforce_retention(self._warnings)
         except (OSError, RestoreStoreError) as exc:
             self._warnings.append(f"restore retention failed; materials retained: {exc}")
 
@@ -428,23 +429,25 @@ class RestoreStore:
             path = path.replace("/", "\\")
             path_key = path.casefold()
             previous = context.captured.get(path_key)
+            pending: dict[str, bytes] = {}
             if previous is None:
                 if len(context.captured) >= MAX_ENTRIES_PER_POINT:
                     self._mark_availability(context.session_id, context.point_id, INCOMPLETE)
                     raise RestoreStoreError("restore point entry limit reached; file not modified")
-                first_before = None if before is None else self._store_blob(before)
+                first_before = None if before is None else _sha256(before)
                 previous = (op, first_before)
-            after_sha = self._store_blob(after)
-            blobs = {sha for sha in (previous[1], after_sha) if sha is not None}
-            if not self._fits_with_active_points(blobs):
+                if before is not None:
+                    pending[first_before] = before
+            after_sha = _sha256(after)
+            pending[after_sha] = after
+            if not self._fits_material_quota({sha: len(data) for sha, data in pending.items()}):
                 self._mark_availability(context.session_id, context.point_id, INCOMPLETE)
-                self._maintain_retention(protected=context.point_id)
                 raise RestoreStoreError("restore point blob limit reached; file not modified")
+            for data in pending.values():
+                self._store_blob(data)
             if context.point_id is None:
                 point_id = _new_point_id()
-                pin = self._points_dir() / f".active-{context.session_id}.{point_id}"
-                self._check_own(pin)
-                context.pin = os.fdopen(_lock_file(pin), "rb", buffering=0)
+                context.pin = self._pin_point(context.session_id, point_id)
                 context.point_id = point_id
             entry = StoredEntry(path=path, op=previous[0], before_sha256=previous[1],
                                 after_sha256=after_sha, size_bytes=len(after))
@@ -454,7 +457,7 @@ class RestoreStore:
                 winerror=None,
             ))
             context.captured[path_key] = previous
-            self._maintain_retention(protected=context.point_id)
+            self._maintain_retention()
             return CaptureTicket(
                 point_id=context.point_id, relative_path=path, op=previous[0],
                 before_sha256=previous[1], after_sha256=after_sha, size_bytes=len(after),
@@ -503,32 +506,40 @@ class RestoreStore:
 
     # ---- 读取 (存储事实; 中立 DTO 由查看票投影) ----
 
+    @contextlib.contextmanager
     def backup_restore(self, session_id: str, epoch_id: str | None,
                        source_point: str,
-                       paths: tuple[tuple[str, bytes | None, bytes | None], ...]) -> str:
-        """完整备份先于工作区发布；before=None 是可还原的缺失 tombstone。"""
-        with self._lock, self._storage_guard():
-            if self._context is not None:
-                raise RestoreStoreError("request capture is still active")
-            context = _RequestContext(None, epoch_id, _checked_session_id(session_id))
-            point_id = _new_point_id()
-            entries = tuple(StoredEntry(
-                path, OP_CREATE if current is None else OP_MODIFY,
-                self._store_blob(current) if current is not None else None,
-                self._store_blob(desired) if desired is not None else None,
-                len(desired) if desired is not None else 0,
-            ) for path, current, desired in paths)
-            blobs = {sha for e in entries for sha in (e.before_sha256, e.after_sha256) if sha}
-            if not self._fits_with_active_points(blobs):
+                       paths: tuple[tuple[str, bytes | None, bytes | None], ...]):
+        """备份先于发布，并保护材料到还原执行和结算退出。"""
+        with contextlib.ExitStack() as lifetime:
+            with self._lock, self._storage_guard():
+                if self._context is not None:
+                    raise RestoreStoreError("request capture is still active")
+                context = _RequestContext(None, epoch_id, _checked_session_id(session_id))
+                point_id = _new_point_id()
+                blobs: dict[str, bytes] = {}
+                entries = []
+                for path, current, desired in paths:
+                    before = _sha256(current) if current is not None else None
+                    after = _sha256(desired) if desired is not None else None
+                    if current is not None:
+                        blobs[before] = current
+                    if desired is not None:
+                        blobs[after] = desired
+                    entries.append(StoredEntry(path, OP_CREATE if before is None else OP_MODIFY,
+                                               before, after, len(desired) if desired is not None else 0))
+                if not self._fits_material_quota({sha: len(data) for sha, data in blobs.items()}):
+                    raise RestoreStoreError("restore backup exceeds blob quota")
+                for data in blobs.values():
+                    self._store_blob(data)
+                lifetime.enter_context(self._pin_point(context.session_id, point_id))
+                row = _index_row(context, row=ROW_ENTRY, point_id=point_id,
+                                 kind=KIND_PRE_RESTORE, commit_state="unknown", source="committed",
+                                 entries=tuple(entries), seq=None, winerror=None)
+                row["links"] = [source_point]
+                self._append_row(row)
                 self._maintain_retention()
-                raise RestoreStoreError("restore backup exceeds blob quota")
-            row = _index_row(context, row=ROW_ENTRY, point_id=point_id,
-                             kind=KIND_PRE_RESTORE, commit_state="unknown", source="committed",
-                             entries=entries, seq=None, winerror=None)
-            row["links"] = [source_point]
-            self._append_row(row)
-            self._maintain_retention(protected=point_id)
-            return point_id
+            yield point_id
 
     def finish_restore(self, session_id: str, backup_point_id: str, results: tuple) -> None:
         """追加执行事实；不把备份的候选 after 冒称为已经全部发布。"""
@@ -541,7 +552,56 @@ class RestoreStore:
                 {"path": r.relative_path, "state": r.state, "winerror": r.winerror}
                 for r in results]
             self._append_row(row)
-            self._maintain_retention(protected=backup_point_id)
+            self._maintain_retention()
+
+    @contextlib.contextmanager
+    def import_legacy_material(self, source: RestoreStore, session_id: str, *, repair: bool = False):
+        """复制还原材料和索引，与调用方的数据库发布共享目标存储锁。"""
+        source_index = source._index_path(session_id)
+        source._check_own(source_index)
+        target_index = self._index_path(session_id)
+        if not source_index.is_file() or (repair and not target_index.is_file()):
+            yield
+            return
+        with self._lock, self._storage_guard():
+            self._check_own(target_index)
+            raw = source_index.read_bytes()
+            source_size = cache(source._blob_size)
+            if repair:
+                # 按目标已有索引修补。即使源点另缺一份材料，它仍能提供完好的单个 blob。
+                digests = (_legacy_references(raw, lambda _: 0)
+                           & _legacy_references(target_index.read_bytes(), lambda _: 0))
+            else:
+                digests = _legacy_references(raw, source_size)
+            missing: dict[str, int] = {}
+            for digest in digests:
+                path = self._blobs_dir() / digest
+                self._check_own(path)
+                if self._blob_size(digest) is not None:
+                    continue
+                size = source_size(digest)
+                if size is None:
+                    if repair:
+                        continue
+                    raise RestoreStoreError(f"legacy restore material disappeared: {digest}")
+                missing[digest] = size
+            if missing:
+                # 导入尚未发布数据库，不能预先逐出其他目标会话来腾空间。
+                if sum((self._stored_blob_sizes() | missing).values()) > BLOB_TOTAL_LIMIT_BYTES:
+                    raise RestoreStoreError("legacy restore material exceeds workspace blob quota")
+                for digest in sorted(missing):
+                    self._store_blob(source.read_blob(digest))
+            if not repair:
+                staged = target_index.with_name(f".migrate-{uuid.uuid4().hex}")
+                try:
+                    with staged.open("xb") as handle:
+                        handle.write(raw)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.replace(staged, target_index)
+                finally:
+                    staged.unlink(missing_ok=True)
+            yield
 
     def read_points(self, session_id: str) -> tuple[StoredPoint, ...]:
         """本会话全部还原点, 新→旧; availability 按 blob 核验与条目上限如实标注."""
@@ -615,15 +675,13 @@ class RestoreStore:
                     except (OSError, RestoreStoreError) as exc:
                         warnings.append(f"{path}: {exc}")
 
-    def _enforce_retention(self, warnings: list[str], *, protected: str | None = None) -> None:
+    def _enforce_retention(self, warnings: list[str]) -> None:
         """每会话最近 100 点 + 工作区 blob 总量 ≤512 MiB; 逐出点保留索引行 (标 expired)."""
         retained: list[StoredPoint] = []
         fallback_blobs: dict[str, set[str]] = {}
         self._check_own(self._points_dir())
         self._check_own(self._blobs_dir())
         active = set(self._active_points(warnings))
-        if protected is not None:
-            active.add(protected)
         active_blobs: set[str] = set()
         complete = True
         for path in sorted(self._points_dir().glob("*.jsonl")):
@@ -727,12 +785,37 @@ class RestoreStore:
                     self._delete_own_file(path, warnings)
         return active
 
-    def _fits_with_active_points(self, blobs: set[str]) -> bool:
+    def _pin_point(self, session_id: str, point_id: str) -> BinaryIO:
+        pin = self._points_dir() / f".active-{session_id}.{point_id}"
+        self._check_own(pin)
+        return os.fdopen(_lock_file(pin), "rb", buffering=0)
+
+    def _fits_material_quota(self, sizes: dict[str, int]) -> bool:
+        """写入前计入在用材料；索引无法支持回收时，以实际磁盘用量准入。"""
         active = self._active_points()
         point_ids = set(active)
+        pinned = set()
         for session_id in set(active.values()):
-            blobs.update(_indexed_blobs(self._read_index(session_id), point_ids))
-        return sum(self._blob_size(sha) or 0 for sha in blobs) <= BLOB_TOTAL_LIMIT_BYTES
+            pinned.update(_indexed_blobs(self._read_index(session_id), point_ids))
+        pinned_bytes = sum(self._blob_size(sha) or 0 for sha in pinned - sizes.keys())
+        if sum(sizes.values()) + pinned_bytes > BLOB_TOTAL_LIMIT_BYTES:
+            return False
+        if sum((self._stored_blob_sizes() | sizes).values()) <= BLOB_TOTAL_LIMIT_BYTES:
+            return True
+        for path in self._points_dir().glob("*.jsonl"):
+            try:
+                self._read_index(path.stem)
+            except (OSError, RestoreStoreError):
+                return False  # 回收也会保留这些材料，不能预支可回收空间。
+            if path.stem in self._torn_tails:
+                return False
+        return True
+
+    def _stored_blob_sizes(self) -> dict[str, int]:
+        with os.scandir(self._blobs_dir()) as blobs:
+            return {entry.name: entry.stat(follow_symlinks=False).st_size for entry in blobs
+                    if (_is_sha256(entry.name) or entry.name.startswith(".tmp-"))
+                    and entry.is_file(follow_symlinks=False)}
 
     # ---- 存储细节 ----
 
@@ -1077,6 +1160,16 @@ def _points_from_rows(rows: list[dict], blob_size,
             links=tuple(head["links"] or ()),
         ))
     return points
+
+
+def _legacy_references(raw: bytes, blob_size) -> set[str]:
+    # 保留原索引字节供恢复诊断。只复制有效记录所引用的材料。
+    rows = [row for line in raw.split(b"\n") if (row := _decode_row(line)) is not None]
+    fallback_blobs: dict[str, set[str]] = {}
+    points = _points_from_rows(rows, blob_size, fallback_blobs=fallback_blobs)
+    return {sha for point in points if point.availability != EXPIRED
+            for sha in _point_blobs(point) | fallback_blobs[point.point_id]
+            if blob_size(sha) is not None}
 
 
 def _indexed_blobs(rows: list[dict], point_ids: set[str]) -> set[str]:

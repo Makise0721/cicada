@@ -727,9 +727,11 @@ async def test_cancelled_finalization_is_tracked_until_close_reports_it(tmp_path
     await asyncio.gather(*session._undead_tasks, return_exceptions=True)
 
 
-async def test_cancelled_finalization_consumes_cleanup_exception(tmp_path):
+@pytest.mark.parametrize("already_done", [False, True])
+async def test_cancelled_finalization_consumes_cleanup_exception(tmp_path, already_done):
     root = _repo(tmp_path)
     session = await open_application(_config(root, script=_script({"stop": True}), plan=_plan(root)))
+    collector = Collector(session)
     entered = asyncio.Event()
     cleanup_raised = asyncio.Event()
 
@@ -737,7 +739,10 @@ async def test_cancelled_finalization_consumes_cleanup_exception(tmp_path):
         async def finalize_current(self, cancel):
             entered.set()
             try:
-                await asyncio.Future()
+                if already_done:
+                    asyncio.get_running_loop().call_soon(request.cancel)
+                else:
+                    await asyncio.Future()
             finally:
                 cleanup_raised.set()
                 raise RuntimeError("finalization cleanup failed")
@@ -750,13 +755,21 @@ async def test_cancelled_finalization_consumes_cleanup_exception(tmp_path):
     try:
         request = asyncio.create_task(session.execute("取消收尾"))
         await asyncio.wait_for(entered.wait(), timeout=5)
-        request.cancel()
+        if not already_done:
+            request.cancel()
         with pytest.raises(asyncio.CancelledError):
             await request
         assert cleanup_raised.is_set()
         assert await session.aclose() is None
         assert unhandled == []
+        report = session.diagnostics_report()
+        (fault,) = report["finalization_cleanup_errors"]
+        assert fault["run_id"] == next(run_id for run_id, phase in collector.phases if phase == "finalizing")
+        assert fault["error_type"] == "RuntimeError"
+        assert fault["function"] == "finalize_current"
+        assert "finalization cleanup failed" not in str(report)
     finally:
+        collector.stop()
         loop.set_exception_handler(previous)
 
 
