@@ -141,7 +141,7 @@ class Broker:
                     self.record("model-refused", reason="admission",
                                 detail=type(exc).__name__ + ": " + str(exc)[:200])
                     raise
-            if any(not item.resolved for item in self.gate.observations.values()):
+            if any(not item.settled for item in self.gate.observations.values()):
                 self.stop("unconfirmed-previous-send")
                 raise AttemptBudgetError("previous send lacks production confirmation")
             self.inflight = asyncio.current_task()
@@ -204,7 +204,7 @@ class Broker:
             self.record("seal")
             reason = json.loads(body).get("reason")
             if reason == lifecycle.CHILD_BUDGET_EXHAUSTED:
-                if self.inflight is not None or any(not item.resolved for item in self.gate.observations.values()):
+                if self.inflight is not None or any(not item.settled for item in self.gate.observations.values()):
                     self.stop("unconfirmed-previous-send")
                     raise AttemptBudgetError("previous send lacks production confirmation")
                 self.gate.seal_network(reason)
@@ -420,7 +420,8 @@ async def watch_parent(endpoint: str, token: str, task, diagnostics: dict | None
             await asyncio.sleep(WATCH_INTERVAL_S)
 
 
-async def _child(config_path: Path, diagnostics: dict | None = None) -> dict:
+async def _child(config_path: Path, diagnostics: dict | None = None, *,
+                 facts: dict | None = None) -> dict:
     config = load_json(config_path)
     workspace = Path(config["workspace"])
     gate = RemoteGate(config["endpoint"], config["token"])
@@ -434,6 +435,7 @@ async def _child(config_path: Path, diagnostics: dict | None = None) -> dict:
     # 诊断容器由 main() 持有: 异常退出时也要落盘 (取消/异常路径才是最需要证据的路径)。
     diagnostics = diagnostics if diagnostics is not None else {
         "watch": {"stop_seen": False, "failures": 0, "total_failures": 0}, "streams": []}
+    facts = facts if facts is not None else {}
     spec = lifecycle.LifecycleSpec(workspace=workspace, instruction=config["instruction"],
         model_doc=config["model"], checks=(CheckDefinition("check-1", check_command, timeout),),
         cost_control=ledger)
@@ -452,18 +454,25 @@ async def _child(config_path: Path, diagnostics: dict | None = None) -> dict:
                                                diagnostics))
     try:
         result = await task
-        result["finalization_state"] = "completed"
+        facts.update(result)
+        facts["finalization_state"] = "completed"
         source = diagnostics["watch"].get("cancel_source")
         if source is not None:
-            result.update(cancelled=True, cancel_source=source)
-        result["process_ledger"] = lifecycle._ledger_facts(ledger)
-        result["pid"] = os.getpid()
-        result["diagnostics"] = diagnostics
-        return result
+            facts.update(cancelled=True, cancel_source=source)
+        return facts
     finally:
-        watcher.cancel()
-        await asyncio.gather(watcher, return_exceptions=True)
-        await gate.aclose()
+        facts["process_ledger"] = lifecycle._ledger_facts(ledger)
+        facts["pid"] = os.getpid()
+        facts["diagnostics"] = diagnostics
+        try:
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+        finally:
+            try:
+                await gate.aclose()
+            except BaseException as exc:
+                facts["transport_close_error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
+                raise
 
 
 def _child_env(child_root: Path) -> dict:
@@ -842,16 +851,23 @@ def main():
             stack.enter_context(contextlib.redirect_stderr(handle))
         print(f"pid={os.getpid()} phase={config['phase']} scenario={config['scenario']}",
               flush=True)
+        facts: dict = {}
         try:
-            facts = asyncio.run(_child(args.config, diagnostics))
+            facts = asyncio.run(_child(args.config, diagnostics, facts=facts))
             code = 0
         except BaseException as exc:
-            facts, code = {"error_type": type(exc).__name__, "error_detail": str(exc)[:300],
-                           "finalization_state": "unconfirmed"}, 2
+            code = 2
+            facts.setdefault("finalization_state", "unconfirmed")
+            facts.update({"error_type": type(exc).__name__, "error_detail": str(exc)[:300]})
             if isinstance(exc, asyncio.CancelledError):
-                facts.update(cancelled=True, finalization_state="cancelled",
-                             cancel_source=diagnostics["watch"].get("cancel_source", "unattributed"))
-            facts.update(diagnostics.get("local_close", {}))
+                facts["cancelled"] = True
+                facts["cancel_source"] = diagnostics["watch"].get("cancel_source", "unattributed")
+                if facts["finalization_state"] == "unconfirmed":
+                    facts["finalization_state"] = "cancelled"
+            if "requests" not in facts and "completed_requests" in diagnostics:
+                facts["requests"] = diagnostics.pop("completed_requests")
+            if "closed_ok" not in facts:
+                facts.update(diagnostics.get("local_close", {}))
             traceback.print_exc()
     facts.setdefault("diagnostics", diagnostics)
     write_json(child_root / (config["phase"] + "-facts.json"), facts)

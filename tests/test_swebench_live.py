@@ -519,6 +519,78 @@ async def test_batch_keeps_delivery_when_cancelled_during_watch_cleanup(tmp_path
     assert facts["closed_ok"] is True
 
 
+def test_deepseek_child_keeps_delivery_when_transport_close_fails(tmp_path, monkeypatch):
+    import sys
+    from tests.support import swebench_live as live
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    profile = tmp_path / "profile.json"
+    profile.write_text(json.dumps({"schema_version": 1, "source": "https://example.org/pricing",
+        "checked_at": "2026-10-16", "models": {"deepseek-flash": {
+            "input_cny_per_million": "2", "output_cny_per_million": "8"}}}), encoding="utf-8")
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({
+        "workspace": str(workspace), "child_root": str(tmp_path), "phase": PROCESS_1,
+        "scenario": "coding", "endpoint": "http://127.0.0.1:1", "token": "tok",
+        "check_command": "Write-Output ok", "check_timeout_s": 5, "profile": str(profile),
+        "model": {"normal": {"model": "deepseek-flash", "thinking": "enabled",
+                             "reasoning_effort": "low", "num_ctx": 32768, "max_tokens": 8192}},
+        "instruction": "solve task",
+    }), encoding="utf-8")
+
+    async def completed_coding(*args, **kwargs):
+        return {
+            "requests": [{"name": "coding", "exit_code": 0, "stop_reason": "stop",
+                          "delivery": {"model_stopped": True, "can_deliver": True,
+                                       "blocking_reasons": []}}],
+            "completed_events": 1, "closed_ok": True, "close_problem": None,
+        }
+
+    async def quiet_watch(*args, **kwargs):
+        await asyncio.Future()
+
+    async def broken_aclose(self):
+        raise RuntimeError("transport close failed")
+
+    monkeypatch.setattr(lifecycle, "run_process_coding", completed_coding)
+    monkeypatch.setattr(live, "watch_parent", quiet_watch)
+    monkeypatch.setattr(RemoteGate, "aclose", broken_aclose)
+    monkeypatch.setattr(sys, "argv", ["swebench_live", "child", "--config", str(config)])
+
+    code = live.main()
+    assert code == 2
+    facts = json.loads((tmp_path / f"{PROCESS_1}-facts.json").read_text(encoding="utf-8"))
+    assert facts["finalization_state"] == "completed"
+    assert facts["closed_ok"] is True
+    assert facts["requests"][0]["delivery"]["can_deliver"] is True
+    assert "transport close failed" in facts["transport_close_error"]
+    assert facts["error_type"] == "RuntimeError"
+
+
+def test_broker_stops_on_child_budget_exhausted_after_unsettled_send(tmp_path):
+    async def run():
+        frame = lifecycle._text_frame(0, "missing usage")
+        frame.pop("usage")
+        gate = _gate(tmp_path, httpx.MockTransport(lambda request: lifecycle._sse([frame])))
+        broker = Broker(gate=gate, check=lambda: None, deadline=time.monotonic() + 10)
+        try:
+            await broker.dispatch("/model", _body())
+            obs = next(iter(gate.observations.values()))
+            assert obs.resolved is True and obs.settled is False
+            assert gate.budget.totals()["pending_cent"] > 0
+            with pytest.raises(AttemptBudgetError, match="confirmation"):
+                await broker.dispatch("/seal", json.dumps({"reason": lifecycle.CHILD_BUDGET_EXHAUSTED}).encode())
+            assert broker.stopped is True
+            assert broker.stop_reason == "unconfirmed-previous-send"
+            assert not broker.budget_exhausted
+            assert gate.budget.totals()["pending_cent"] > 0
+        finally:
+            await broker.close()
+            gate.budget.release()
+    asyncio.run(run())
+
+
 def test_broker_remote_transport_requires_production_confirmation_and_keeps_key_parent_side(tmp_path):
     seen = []
 

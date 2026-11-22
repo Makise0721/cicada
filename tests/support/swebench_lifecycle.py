@@ -111,6 +111,7 @@ class GateObservation:
     closed: bool = False
     transport_error: str | None = None
     resolved: bool = False
+    settled: bool = False
     # 结算需要**两侧证据齐备**: transport 侧 (2xx + usage + DONE + EOF + 流已关闭)
     # 与**生产侧** (模型自己的终结事件, 且其计量与观察到的 usage 逐位一致)。
     # 规格 §3 要求"完整合法 usage、成功终局、DONE、EOF、响应关闭和生产确认
@@ -266,6 +267,7 @@ class AttemptGateTransport(httpx.AsyncBaseTransport):
         settled_ok = bool(self.budget.settle(observation.call_id, metrics,
                                              complete=complete,
                                              closed=observation.closed))
+        observation.settled = settled_ok
         self.resolved_ids.append(observation.call_id)
         if settled_ok:
             self.settled_ids.append(observation.call_id)
@@ -557,7 +559,12 @@ async def run_process_1(spec: LifecycleSpec, transport, *, system_prompt: str,
         facts["completed_events"] = log.completed
         facts["state"] = session.persistence.mode
     finally:
-        await close_process(session, log, facts, diagnostics=diagnostics)
+        try:
+            await close_process(session, log, facts, diagnostics=diagnostics)
+        except BaseException:
+            if diagnostics is not None and facts.get("requests"):
+                diagnostics["completed_requests"] = list(facts["requests"])
+            raise
     return facts
 
 
@@ -604,10 +611,15 @@ async def run_process_2(spec: LifecycleSpec, transport, budget: AttemptBudget, *
             if facts["restored_requests"] != 2 or session.view_only_reason:
                 raise AttemptBudgetError("restore did not admit two committed requests")
             outcome = await session.execute(prompts["R3"])
-        facts["requests"] = [_request_facts("R3", outcome)]
+            facts["requests"] = [_request_facts("R3", outcome)]
         facts["completed_events"] = log.completed
     finally:
-        await close_process(session, log, facts, diagnostics=diagnostics)
+        try:
+            await close_process(session, log, facts, diagnostics=diagnostics)
+        except BaseException:
+            if diagnostics is not None and facts.get("requests"):
+                diagnostics["completed_requests"] = list(facts["requests"])
+            raise
     return facts
 
 # --- 离线 fixture (MockTransport) ---
@@ -1095,10 +1107,15 @@ async def run_process_coding(spec: LifecycleSpec, transport, *, system_prompt: s
     try:
         with production_confirmation(transport, diagnostics):
             outcome = await session.execute(build_coding_prompt(spec.instruction))
-        facts["requests"].append(_request_facts("coding", outcome))
+            facts["requests"].append(_request_facts("coding", outcome))
         facts["completed_events"] = log.completed
     finally:
-        await close_process(session, log, facts, diagnostics=diagnostics)
+        try:
+            await close_process(session, log, facts, diagnostics=diagnostics)
+        except BaseException:
+            if diagnostics is not None and facts.get("requests"):
+                diagnostics["completed_requests"] = list(facts["requests"])
+            raise
     return facts
 
 
