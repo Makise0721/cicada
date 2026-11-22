@@ -25,7 +25,7 @@ import tempfile
 import contextlib
 import time
 import uuid
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 import httpx
@@ -326,11 +326,18 @@ class _ObservedStream(httpx.AsyncByteStream):
 # --- 生产确认: 包装模型 stream 取得终结事实 ---
 
 
+CHILD_BUDGET_EXHAUSTED = "child-budget-exhausted"
+_LOCAL_BUDGET_REFUSALS = {
+    "model call limit reached; not sent",
+    "model cost upper bound exceeds remaining allowance; not sent",
+}
+
+
 def observe_model_stream(original, gate, diagnostics: dict | None = None):
     """包装 ``DeepSeekModel.stream``, 把模型自己的终结事件交给闸做生产确认。
 
-    与旧栈同一接缝: 一次 stream 期间新出现的预订必须恰好一条, 否则视为归因不明
-    并封口 (宁可停在未结算, 也不把别人的 usage 记到这笔上)。事件与请求内容不变。
+    发送后必须恰好有一条关联。子端额度明确拒发时封住后续发送，保留本地收尾。
+    其余无法确认关联的情况仍按归因不明停止。事件与请求内容不变。
 
     每次 stream 的"新预订数/终局/错误分类"都写进 ``diagnostics``: 封口语义本身不改,
     但必须留下**为什么**封口的证据 (首次 live 就是缺这一条而无法判定根因)。
@@ -351,8 +358,20 @@ def observe_model_stream(original, gate, diagnostics: dict | None = None):
         finally:
             new_ids = list(gate.observations)[before:]
             decision_error = None
+            refusal = None
+            if not new_ids and completed and terminal is not None and terminal.stop_reason == "error":
+                # 生产流可能附加重试说明；只接受发送次数为零的额度拒发。
+                error = terminal.error or ""
+                reason, separator, retry = error.partition(" (attempt 0/")
+                if reason in _LOCAL_BUDGET_REFUSALS and (
+                    not separator or retry.endswith("; stopped: admission refused)")
+                ):
+                    refusal = reason
             try:
-                if len(new_ids) != 1:
+                if refusal is not None:
+                    gate.seal_network(CHILD_BUDGET_EXHAUSTED)
+                    gate.budget.seal(CHILD_BUDGET_EXHAUSTED)
+                elif len(new_ids) != 1:
                     gate.seal_network("ambiguous-call-correlation")
                     gate.budget.seal("ambiguous call correlation")
                 else:
@@ -374,6 +393,8 @@ def observe_model_stream(original, gate, diagnostics: dict | None = None):
                     }
                     if decision_error is not None:
                         record["decision_error"] = decision_error
+                    if refusal is not None:
+                        record["local_budget_refusal"] = refusal
                     diagnostics.setdefault("streams", []).append(record)
         if terminal is not None:
             yield terminal
@@ -496,7 +517,8 @@ async def open_process(spec: LifecycleSpec, transport, *, session_id: str | None
 
 def _request_facts(name: str, outcome) -> dict:
     facts = {"name": name, "exit_code": outcome.exit_code,
-             "stop_reason": outcome.result.stop_reason}
+             "stop_reason": outcome.result.stop_reason,
+             "delivery": None if outcome.decision is None else asdict(outcome.decision)}
     persistence = outcome.persistence
     if persistence is not None:
         facts.update({"saved": persistence.saved, "request_id": persistence.request_id,

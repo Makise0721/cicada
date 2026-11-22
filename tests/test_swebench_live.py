@@ -422,6 +422,103 @@ def _body():
         "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": "x"}]}).encode()
 
 
+async def test_deepseek_child_cost_refusal_seals_sends_and_finishes_locally(tmp_path):
+    from cicada.costs import CostLedger
+    from cicada.plugins.coding.verification_contracts import CheckDefinition
+    from cicada.prompting import compose_system_prompt
+    from tests.support.app import repo
+
+    workspace = repo(tmp_path)
+    gate = _gate(tmp_path, httpx.MockTransport(lambda request: lifecycle._sse([
+        lifecycle._call_frame(0, [("read", {"path": "sample.py"})], finish="tool_calls"),
+    ])))
+    broker = Broker(gate=gate, check=lambda: None, deadline=time.monotonic() + 20)
+    endpoint = broker.start()
+    diagnostics = {}
+    ledger = CostLedger(tmp_path / "child-cost", max_calls=1)
+    spec = lifecycle.LifecycleSpec(workspace, "read a file",
+        checks=(CheckDefinition("check-1", "Write-Output check", 5),),
+        model_doc={"normal": {"model": "deepseek-flash", "thinking": "enabled",
+                              "reasoning_effort": "low", "num_ctx": 32768, "max_tokens": 8192}},
+        cost_control=ledger)
+    prompt, info = compose_system_prompt(workspace)
+
+    async def child_run():
+        remote = RemoteGate(endpoint, broker.token)
+        try:
+            return await lifecycle.run_process_coding(spec, remote, system_prompt=prompt,
+                prompt_info=info, diagnostics=diagnostics)
+        finally:
+            await remote.aclose()
+
+    try:
+        facts = await asyncio.to_thread(lambda: asyncio.run(child_run()))
+        assert gate.handoffs == ledger.snapshot.calls == 1
+        refused = diagnostics["streams"][-1]
+        assert refused["new_correlations"] == 0
+        assert refused["terminal_error"].startswith("model call limit reached; not sent")
+        assert not broker.stopped
+        assert facts["completed_events"] == 1 and facts["closed_ok"]
+        assert facts["requests"][0]["delivery"]["can_deliver"] is False
+        with pytest.raises(AttemptBudgetError, match="budget exhausted"):
+            await broker.dispatch("/model", _body())
+        assert gate.handoffs == 1
+    finally:
+        await broker.close()
+        gate.budget.release()
+
+
+async def test_batch_keeps_delivery_when_cancelled_during_watch_cleanup(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from cicada.application import ApplicationClosed
+    from cicada.reporting import DeliveryDecision
+    from tests.support import swebench_batch as batch
+
+    watching, cleanup_started = asyncio.Event(), asyncio.Event()
+
+    class CompletedSession:
+        def subscribe(self, observer):
+            self.observer = observer
+
+        async def execute(self, prompt):
+            await watching.wait()
+            return SimpleNamespace(exit_code=0, decision=DeliveryDecision(True, True, ()),
+                                   result=SimpleNamespace(stop_reason="stop", model_calls=()))
+
+        async def aclose(self):
+            self.observer(ApplicationClosed())
+
+    async def open_completed(config):
+        return CompletedSession()
+
+    async def watch(*args):
+        watching.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cleanup_started.set()
+            await asyncio.Future()
+
+    monkeypatch.setattr("cicada.application.open_application", open_completed)
+    monkeypatch.setattr(batch, "watch_parent", watch)
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"workspace": str(tmp_path), "child_root": str(tmp_path),
+        "endpoint": "http://127.0.0.1:1", "token": "fixture", "routing_session": "fixture",
+        "check_command": "Write-Output check", "instruction": "task", "source_root": "src/"}),
+        encoding="utf-8")
+    run = asyncio.create_task(batch.child(config))
+    await asyncio.wait_for(cleanup_started.wait(), timeout=5)
+    run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run
+    facts = json.loads((tmp_path / "process-1-facts.json").read_text(encoding="utf-8"))
+    assert facts["finalization_state"] == "completed"
+    assert facts["delivery"]["can_deliver"] is True
+    assert facts["cancelled"] and facts["cancel_source"] == "unattributed"
+    assert facts["closed_ok"] is True
+
+
 def test_broker_remote_transport_requires_production_confirmation_and_keeps_key_parent_side(tmp_path):
     seen = []
 

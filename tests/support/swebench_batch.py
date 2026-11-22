@@ -415,26 +415,30 @@ async def child(config_path):
             watcher = asyncio.create_task(watch_parent(config["endpoint"], config["token"], task, diagnostics))
             try:
                 outcome = await task
-            except asyncio.CancelledError:
-                facts.update(finalization_state="cancelled", cancelled=True, delivery=None,
-                             cancel_source=diagnostics["watch"].get("cancel_source", "unattributed"))
-                raise
+                facts.update(finalization_state="completed", exit_code=outcome.exit_code,
+                             stop_reason=outcome.result.stop_reason,
+                             delivery=None if outcome.decision is None else asdict(outcome.decision),
+                             completed_events=log.completed,
+                             model_elapsed_s=sum(c.elapsed_s for c in outcome.result.model_calls),
+                             prompt_sha256=info.prompt_sha256, prompt_version=info.version)
             finally:
                 watcher.cancel()
                 await asyncio.gather(watcher, return_exceptions=True)
-        facts.update(finalization_state="completed", exit_code=outcome.exit_code,
-                     stop_reason=outcome.result.stop_reason,
-                     delivery=None if outcome.decision is None else asdict(outcome.decision),
-                     completed_events=log.completed,
-                     model_elapsed_s=sum(c.elapsed_s for c in outcome.result.model_calls),
-                     prompt_sha256=info.prompt_sha256, prompt_version=info.version)
-        source = diagnostics["watch"].get("cancel_source")
-        if source is not None:
-            facts.update(cancelled=True, cancel_source=source)
+    except asyncio.CancelledError:
+        facts["cancelled"] = True
+        if facts["finalization_state"] == "unconfirmed":
+            facts.update(finalization_state="cancelled", delivery=None)
+        raise
     finally:
         try:
             await lifecycle.close_process(session, log, facts)
+        except asyncio.CancelledError:
+            facts["cancelled"] = True
+            raise
         finally:
+            source = diagnostics["watch"].get("cancel_source")
+            if source is not None or facts.get("cancelled"):
+                facts.update(cancelled=True, cancel_source=source or "unattributed")
             write_json(root / "process-1-facts.json", facts)
     return facts
 

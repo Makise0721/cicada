@@ -202,8 +202,16 @@ class Broker:
             return 200, {}, b"{}"
         if route == "/seal":
             self.record("seal")
+            reason = json.loads(body).get("reason")
+            if reason == lifecycle.CHILD_BUDGET_EXHAUSTED:
+                if self.inflight is not None or any(not item.resolved for item in self.gate.observations.values()):
+                    self.stop("unconfirmed-previous-send")
+                    raise AttemptBudgetError("previous send lacks production confirmation")
+                self.gate.seal_network(reason)
+                self.gate.budget.seal(reason)
+                self.record("network-sealed", reason=reason)
             # 额度拒发没有产生关联 ID；子端看到零关联时的封口不升级成硬停止。
-            if not (self.budget_exhausted and json.loads(body).get("reason") == "ambiguous call correlation"):
+            elif not (self.budget_exhausted and reason == "ambiguous call correlation"):
                 self.stop("child-sealed")
             return 200, {}, b"{}"
         if route == "/check":
@@ -246,9 +254,10 @@ class Broker:
 
     @property
     def budget_exhausted(self) -> bool:
-        return (self.gate.network_sealed_reason == "attempt-budget-refused"
-                and self.gate.budget.sealed_reason in (
-                    "physical-call-limit", "call limit reached", "amount limit reached"))
+        return (self.gate.network_sealed_reason == lifecycle.CHILD_BUDGET_EXHAUSTED
+                or (self.gate.network_sealed_reason == "attempt-budget-refused"
+                    and self.gate.budget.sealed_reason in (
+                        "physical-call-limit", "call limit reached", "amount limit reached")))
 
     def stop(self, reason):
         first = self.stop_reason is None
@@ -336,7 +345,7 @@ class RemoteGate(httpx.AsyncBaseTransport):
             return response.json()
 
     def seal_network(self, reason):
-        self.network_sealed_reason = reason
+        self.network_sealed_reason = self.network_sealed_reason or reason
 
     def seal(self, reason):
         self.seal_network(reason)
@@ -349,6 +358,8 @@ class RemoteGate(httpx.AsyncBaseTransport):
             "metrics": asdict(terminal.metrics) if terminal and terminal.metrics else None})
 
     async def handle_async_request(self, request):
+        if self.network_sealed_reason == lifecycle.CHILD_BUDGET_EXHAUSTED:
+            raise AttemptBudgetError("child model allowance exhausted; model send refused")
         body = await request.aread()
         local = httpx.Request("POST", self.endpoint + "/model", content=body,
                               headers={"X-PV-Token": self.token})
