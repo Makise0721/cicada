@@ -645,18 +645,18 @@ async def test_finalization_supervision_deadline_returns_nondeliverable(tmp_path
     await session.aclose()
 
 
-async def test_late_artifact_verification_is_not_deliverable(tmp_path, monkeypatch):
-    """评估 M1: 同步工件核验阻塞 event loop 时, 完成时刻已过截止 -> 不可交付.
-
-    计时器无法在阻塞期间运行, 因此不能靠 asyncio.wait 的 timeout 判定; 交付结论
-    必须以核验实际完成时刻为准。
-    """
+@pytest.mark.parametrize("work_blocks", [True, False])
+async def test_artifact_verification_deadline_uses_completion_time(tmp_path, monkeypatch, work_blocks):
+    """核验耗时与核验完成后事件循环的延迟分别影响交付。"""
     import cicada._application.session as app_module
 
-    monkeypatch.setattr(app_module, "REQUEST_FINALIZE_SUPERVISION_S", 0.2)
+    monkeypatch.setattr(app_module, "REQUEST_FINALIZE_SUPERVISION_S", 0.5)
 
     def slow_artifact_check(view):
-        time.sleep(0.4)  # 同步慢读: 正是离线注入的形态
+        if work_blocks:
+            time.sleep(0.7)
+        else:
+            asyncio.get_running_loop().call_soon(time.sleep, 0.7)
         return ()
 
     monkeypatch.setattr(app_module, "verify_receipt_artifacts", slow_artifact_check)
@@ -668,12 +668,11 @@ async def test_late_artifact_verification_is_not_deliverable(tmp_path, monkeypat
         {"text": "done", "stop": True},
     ), plan=_plan(root)))
     outcome = await asyncio.wait_for(session.execute("慢核验"), timeout=5)
-    assert outcome.decision is not None and not outcome.decision.can_deliver
-    # 计时器可能先于完成回调运行 (超时路径) 或晚于实际完成 (迟到路径); 两者都必须
-    # 明确记录核验未按时完成, 绝不把阻塞结束后的成功结果当按时交付。
-    assert "supervision deadline" in outcome.decision.blocking_reasons[0]
-    assert outcome.view is not None and outcome.view.snapshot_ref is None
-    assert outcome.exit_code == 3
+    assert outcome.decision is not None and outcome.decision.can_deliver is not work_blocks
+    if work_blocks:
+        assert "supervision deadline" in outcome.decision.blocking_reasons[0]
+        assert outcome.view is not None and outcome.view.snapshot_ref is None
+    assert outcome.exit_code == (3 if work_blocks else 0)
     await session.aclose()
 
 
@@ -726,6 +725,39 @@ async def test_cancelled_finalization_is_tracked_until_close_reports_it(tmp_path
     for task in session._undead_tasks:
         task.cancel()
     await asyncio.gather(*session._undead_tasks, return_exceptions=True)
+
+
+async def test_cancelled_finalization_consumes_cleanup_exception(tmp_path):
+    root = _repo(tmp_path)
+    session = await open_application(_config(root, script=_script({"stop": True}), plan=_plan(root)))
+    entered = asyncio.Event()
+    cleanup_raised = asyncio.Event()
+
+    class BrokenCleanup(SlowRefreshService):
+        async def finalize_current(self, cancel):
+            entered.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cleanup_raised.set()
+                raise RuntimeError("finalization cleanup failed")
+
+    session._service = BrokenCleanup(session._service, delay=0.0)
+    loop = asyncio.get_running_loop()
+    unhandled = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda loop, context: unhandled.append(context["message"]))
+    try:
+        request = asyncio.create_task(session.execute("取消收尾"))
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+        assert cleanup_raised.is_set()
+        assert await session.aclose() is None
+        assert unhandled == []
+    finally:
+        loop.set_exception_handler(previous)
 
 
 async def test_late_completion_after_close_deadline_keeps_closed_terminal_state(

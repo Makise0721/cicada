@@ -952,17 +952,18 @@ async def _run(args: argparse.Namespace, *, user_config_store: UserConfigStore |
     if session.cost is not None:
         from cicada.costs import cost_lines
         print('\n'.join(cost_lines(session.cost)))
+    exit_code = outcome.exit_code
     if getattr(args, 'export_report', None) is not None:
         try:
             destination = session.export_diagnostics(Path(args.export_report))
             print(f'[report exported: {destination}]')
         except ReportError as exc:
             print(str(exc), file=sys.stderr)
-            return 1
+            exit_code = 1
     if close_error is not None:
         print(f"[session close failed: {close_error}]", file=sys.stderr)
         return 1
-    return outcome.exit_code
+    return exit_code
 
 
 async def _run_tui(

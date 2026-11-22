@@ -1818,7 +1818,7 @@ class ApplicationSession:
     async def _finalize_request(self, result: RunResult) -> RequestOutcome:
         """验证收尾: 扫描末次终结事实 -> refresh -> finalize -> 工件核对 -> 交付判定.
 
-        建立拟定 15 秒监督窗口; 中途锁存 closing 时与 close 截止时间取较早值;
+        建立请求监督窗口; 中途锁存 closing 时与 close 截止时间取较早值;
         超时取消收尾任务并返回明确不可交付结果.
         """
         if self._config.plan is None or self._service is None or self._policy is None:
@@ -1850,13 +1850,13 @@ class ApplicationSession:
         service, policy = self._service, self._policy
         token = CancelToken()
 
-        async def work() -> tuple[VerificationView, ChangeEvidence, DeliveryDecision]:
+        async def work() -> tuple[float, VerificationView, ChangeEvidence, DeliveryDecision]:
             # 末次工具结果 (含最后一轮 check/powershell 错误) 先锁存, 再取最终视图与证据
             policy._scan_terminal_facts(result.messages)
             finalized = await service.finalize_current(token)
             view, evidence = finalized.view, finalized.evidence
             decision = decide_delivery(result, view, evidence, verify_receipt_artifacts(view))
-            return view, evidence, decision
+            return time.monotonic(), view, evidence, decision
 
         async def _quarantine() -> None:
             """取消收尾工作; 任务立即进入隔离列表, 直到终结才移除.
@@ -1878,37 +1878,32 @@ class ApplicationSession:
                 self._undead_tasks = [item for item in self._undead_tasks if item is not task]
 
         task = asyncio.create_task(work())
+        latch = asyncio.create_task(self._close_latch.wait())
         completed_late = False
         try:
-            while True:
-                # close 可能在等待中途锁存并收缩截止时间: 用 FIRST_COMPLETED 重估
-                shielded = asyncio.ensure_future(asyncio.shield(task))
-                latch = asyncio.ensure_future(self._close_latch.wait())
-                try:
-                    remaining = self._effective_deadline(base_deadline) - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    await asyncio.wait(
-                        {shielded, latch}, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
-                    )
-                finally:
-                    latch.cancel()
-                if shielded.done():
-                    finalized = shielded.result()
-                    # 工件核验等同步 IO 会阻塞 event loop, 等待计时器可能晚于实际
-                    # 截止才运行。交付结论以核验实际完成时刻为准: 迟到结果不可信。
-                    if time.monotonic() <= self._effective_deadline(base_deadline):
-                        return finalized
-                    completed_late = True
+            while not task.done():
+                remaining = self._effective_deadline(base_deadline) - time.monotonic()
+                if remaining <= 0:
                     break
-                if latch.done():
-                    continue  # close 刚锁存: 用较早的 close 截止时间重新评估
-                break  # remaining 到点: 超时路径
+                # wait 不会取消输入任务。close 锁存后只等收尾，按缩短后的截止监督。
+                waiters = {task} if self._close_latch.is_set() else {task, latch}
+                done, _ = await asyncio.wait(
+                    waiters, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+                )
+                if not done:
+                    break
+            if task.done():
+                completed_at, view, evidence, decision = task.result()
+                if completed_at <= self._effective_deadline(base_deadline):
+                    return view, evidence, decision
+                completed_late = True
         except BaseException:
-            # 外层取消/异常 (含 shielded.result() 抛出的): 收尾任务不得成为无人
+            # 外层取消/异常 (含 task.result() 抛出的): 收尾任务不得成为无人
             # 持有的后台任务, 必须先隔离再让异常继续传播。
             await _quarantine()
             raise
+        finally:
+            latch.cancel()
         await _quarantine()
         if completed_late:
             reason = (

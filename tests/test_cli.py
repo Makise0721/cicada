@@ -947,10 +947,15 @@ def test_close_failure_is_reported_and_keeps_request_result(tmp_path, monkeypatc
     import cicada.__main__ as m
     from cicada.application import open_application as real_open
 
+    report = tmp_path / "report.json"
+    collide = False
+
     async def open_with_broken_stop(config, **kwargs):
         session = await real_open(config, **kwargs)
 
         async def boom():
+            if collide:
+                report.write_text("keep", encoding="utf-8")
             raise RuntimeError("runtime stop failed")
 
         session._app.runtime.stop = boom
@@ -972,6 +977,16 @@ def test_close_failure_is_reported_and_keeps_request_result(tmp_path, monkeypatc
     assert "[run_summary" in out.value  # 请求事实先完整输出, 不被关闭失败吞掉
     assert "session close failed" in err.value
     assert "runtime stop failed" in err.value
+
+    # 报告在预检后出现；已有报告和两项错误都应保留。
+    collide = True
+    sys.argv[1:1] = ["--export-report", report.name]
+    monkeypatch.setattr(sys, "stdout", out := _CaptureStream())
+    monkeypatch.setattr(sys, "stderr", err := _CaptureStream())
+    assert m.main() == 1
+    assert "[run_summary" in out.value
+    assert "already exists" in err.value and "runtime stop failed" in err.value
+    assert report.read_text(encoding="utf-8") == "keep"
 
 
 def test_save_failure_exits_one(tmp_path, monkeypatch):
