@@ -156,14 +156,51 @@ async def test_not_written_settle_row_drops_its_own_entry_only(tmp_path):
     applied = store.capture(path="x.txt", op="modify", before=b"a\n", after=b"b\n")
     store.settle(applied, commit_state="committed")
     failed = store.capture(path="x.txt", op="modify", before=b"a\n", after=b"c\n")
+    RestoreStore(ws.root).maintenance()
     store.settle(failed, commit_state="not_written", winerror=5)
     untouched = store.capture(path="y.txt", op="create", before=None, after=b"y\n")
     store.settle(untouched, commit_state="not_written", winerror=5)
+    retry = store.capture(path="retry.txt", op="modify", before=b"retry base", after=b"refused")
+    store.settle(retry, commit_state="not_written", winerror=5)
+    RestoreStore(ws.root).maintenance()
+    retry = store.capture(path="retry.txt", op="modify", before=b"retry base", after=b"applied")
+    store.settle(retry, commit_state="committed")
     store.end_request()
 
     point = store.read_points("sess-1")[0]
-    assert [entry.path for entry in point.entries] == ["x.txt"]  # y 未生效 -> 不在
-    assert store.read_blob(point.entries[0].after_sha256) == b"b\n"  # 回退到已生效那份
+    by_path = {entry.path: entry for entry in point.entries}
+    assert set(by_path) == {"x.txt", "retry.txt"}
+    assert store.read_blob(by_path["x.txt"].after_sha256) == b"b\n"
+    assert store.read_blob(by_path["retry.txt"].before_sha256) == b"retry base"
+
+
+@pytest.mark.parametrize("second_state", ["committed", "interrupted"])
+def test_concurrent_retention_keeps_previous_publication_until_settlement(tmp_path, monkeypatch, second_state):
+    ws, store = make(tmp_path)
+    peer = RestoreStore(ws.root)
+    store.begin_request("request", "epoch", "session")
+    first = store.capture(path="a.txt", op="modify", before=b"base", after=b"first")
+    store.settle(first, commit_state="committed")
+    second = store.capture(path="a.txt", op="modify", before=b"first", after=b"second")
+
+    monkeypatch.setattr(restore_store, "BLOB_TOTAL_LIMIT_BYTES", 20)
+    peer.begin_request("other", "epoch", "other-session")
+    with pytest.raises(restore_store.RestoreStoreError, match="blob limit"):
+        peer.capture(path="b.txt", op="create", before=None, after=b"over limit")
+    peer.end_request()
+    peer.maintenance()
+    assert peer.read_blob(first.after_sha256) == b"first"
+    if second_state == "committed":
+        store.settle(second, commit_state="committed")
+        store.note_commit(1)
+    store.end_request(interrupted=second_state == "interrupted")
+    peer.maintenance()
+    point = peer.read_points("session")[0]
+    assert point.availability == AVAILABLE
+    assert peer.read_blob(point.entries[0].before_sha256) == b"base"
+    assert peer.read_blob(point.entries[0].after_sha256) == b"second"
+    assert (peer._blobs_dir() / first.after_sha256).exists() == (second_state == "interrupted")
+    assert not list(peer._points_dir().glob(".active-*"))
 
 
 async def test_no_capture_sink_leaves_file_tools_unchanged(tmp_path):
@@ -265,6 +302,7 @@ async def test_capture_fsync_failure_refuses_publication(tmp_path, monkeypatch, 
     assert result.details["mutation"]["reason"] == "restore_capture_failed"
     assert result.details["mutation"]["state"] == "not_written"
     assert not (ws.root / "a.txt").exists()
+    store.end_request(interrupted=True)
 
 
 async def test_shared_blob_eviction_and_age_expiry_keep_history(tmp_path, monkeypatch):
@@ -401,15 +439,20 @@ def test_torn_trailing_index_row_is_recovered_and_repaired(tmp_path):
     assert orphan.exists()
     assert store.read_blob(ticket.after_sha256) == b"one\n"
     # 恢复后能继续捕获: 下一次写入前截掉半行, 索引保持可解析
-    store.begin_request("req-2", "epoch", "sess-1")
-    second = store.capture(path="b.txt", op="create", before=None, after=b"two\n")
-    store.settle(second, commit_state="committed")
-    store.end_request()
+    peer = RestoreStore(ws.root)
+    peer.begin_request("req-2", "epoch", "sess-1")
+    second = peer.capture(path="b.txt", op="create", before=None, after=b"two\n")
+    peer.settle(second, commit_state="committed")
+    peer.end_request()
     assert b"rp-torn" not in index.read_bytes()
     by_point = {point.point_id: [entry.path for entry in point.entries]
                 for point in store.read_points("sess-1")}
     assert by_point[second.point_id] == ["b.txt"]
     assert store.read_blob(second.after_sha256) == b"two\n"
+    # peer 修完后，已读到健康索引的旧实例也能再次回收。
+    orphan.write_bytes(b"orphan\n")
+    store.maintenance()
+    assert not orphan.exists()
 
 
 async def test_index_tail_without_newline_does_not_swallow_next_capture(tmp_path):

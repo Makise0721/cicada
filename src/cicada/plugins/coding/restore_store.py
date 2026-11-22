@@ -4,8 +4,8 @@
 - 只作为 FileAccess 的可选捕获汇被调用: 发布前落预行 (commit_state=unknown),
   发布在同一队列内落定后追加结算行; 捕获 IO 失败向上抛, 由发布路径映射为
   not_written + reason=restore_capture_failed, 不静默降级;
-- 只写组合层指定的运行状态目录下 `restore/` 自有文件 (blobs/<sha256> 与
-  points/<session_id>.jsonl); 不改会话 SQLite schema, 不依赖 git;
+- 只写组合层指定的运行状态目录下 `restore/` 的材料、索引和锁；
+  不改会话 SQLite schema，不依赖 git;
 - 保留: 每会话最近 100 点、工作区 blob 总量 ≤512 MiB 逐出最旧点、启动机会式清理
   30 天前点; 逐出/缺失标 expired, 不伪装可还原; 清理拒绝 reparse/symlink;
 - 本模块不做 UI、不定义中立 DTO (C5 属查看票)、不自动应用还原点.
@@ -25,6 +25,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import BinaryIO
 
 from cicada.plugins.coding.file_access import CaptureTicket
 from cicada.plugins.coding.workspace import Workspace
@@ -107,6 +108,7 @@ class _RequestContext:
     epoch_id: str | None
     session_id: str
     point_id: str | None = None
+    pin: BinaryIO | None = None
     noted_seq: int | None = None
     # path -> 该(点,路径)首份 (op, before_sha256); 同请求重复改同一路径只留首份 before
     captured: dict[str, tuple[str, str | None]] = field(default_factory=dict)
@@ -266,11 +268,11 @@ class _WorkspaceLock:
             _unlock_file(fd)
 
 
-def _lock_file(path: Path) -> int:
+def _lock_file(path: Path, *, wait: bool = True) -> int:
     """独占打开并加锁; 超时报明确忙碌错误 (调用方决定拒绝捕获或跳过清理)."""
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
     fd = os.open(path, flags, 0o600)
-    deadline = time.monotonic() + WORKSPACE_LOCK_TIMEOUT_S
+    deadline = time.monotonic() + (WORKSPACE_LOCK_TIMEOUT_S if wait else 0.0)
     while True:
         try:
             if os.name == "nt":
@@ -361,6 +363,8 @@ class RestoreStore:
                     winerror=None,
                 )
             try:
+                if context is not None and context.pin is not None:
+                    context.pin.close()
                 if marker is not None or self._restore_root().is_dir():
                     self._ensure_own_dirs()
                     with self._workspace_lock.hold():
@@ -431,13 +435,17 @@ class RestoreStore:
                 first_before = None if before is None else self._store_blob(before)
                 previous = (op, first_before)
             after_sha = self._store_blob(after)
-            active_blobs = self._inflight_blobs(context.session_id, context.point_id)
-            active_blobs.update(sha for sha in (previous[1], after_sha) if sha is not None)
-            if sum(self._blob_size(sha) or 0 for sha in active_blobs) > BLOB_TOTAL_LIMIT_BYTES:
+            blobs = {sha for sha in (previous[1], after_sha) if sha is not None}
+            if not self._fits_with_active_points(blobs):
                 self._mark_availability(context.session_id, context.point_id, INCOMPLETE)
+                self._maintain_retention(protected=context.point_id)
                 raise RestoreStoreError("restore point blob limit reached; file not modified")
             if context.point_id is None:
-                context.point_id = _new_point_id()
+                point_id = _new_point_id()
+                pin = self._points_dir() / f".active-{context.session_id}.{point_id}"
+                self._check_own(pin)
+                context.pin = os.fdopen(_lock_file(pin), "rb", buffering=0)
+                context.point_id = point_id
             entry = StoredEntry(path=path, op=previous[0], before_sha256=previous[1],
                                 after_sha256=after_sha, size_bytes=len(after))
             self._append_row(_index_row(
@@ -511,7 +519,8 @@ class RestoreStore:
                 len(desired) if desired is not None else 0,
             ) for path, current, desired in paths)
             blobs = {sha for e in entries for sha in (e.before_sha256, e.after_sha256) if sha}
-            if sum(self._blob_size(sha) or 0 for sha in blobs) > BLOB_TOTAL_LIMIT_BYTES:
+            if not self._fits_with_active_points(blobs):
+                self._maintain_retention()
                 raise RestoreStoreError("restore backup exceeds blob quota")
             row = _index_row(context, row=ROW_ENTRY, point_id=point_id,
                              kind=KIND_PRE_RESTORE, commit_state="unknown", source="committed",
@@ -586,15 +595,20 @@ class RestoreStore:
 
     def _drop_stale_points(self, warnings: list[str]) -> None:
         self._check_own(self._points_dir())
+        active = self._active_points()
         cutoff = datetime.now(timezone.utc) - timedelta(days=POINT_MAX_AGE_DAYS)
         for path in sorted(self._points_dir().glob("*.jsonl")):
             try:
                 self._check_own(path)
                 rows = self._read_index(path.stem)
+                if path.stem in self._torn_tails:
+                    continue
             except (OSError, RestoreStoreError) as exc:
                 warnings.append(f"{path}: {exc}")
                 continue
             for point in _points_from_rows(rows, self._blob_size):
+                if point.point_id in active:
+                    continue
                 if datetime.fromisoformat(point.created_at) < cutoff and point.availability != EXPIRED:
                     try:
                         self._mark_availability(path.stem, point.point_id, EXPIRED)
@@ -604,26 +618,41 @@ class RestoreStore:
     def _enforce_retention(self, warnings: list[str], *, protected: str | None = None) -> None:
         """每会话最近 100 点 + 工作区 blob 总量 ≤512 MiB; 逐出点保留索引行 (标 expired)."""
         retained: list[StoredPoint] = []
+        fallback_blobs: dict[str, set[str]] = {}
         self._check_own(self._points_dir())
         self._check_own(self._blobs_dir())
+        active = set(self._active_points(warnings))
+        if protected is not None:
+            active.add(protected)
+        active_blobs: set[str] = set()
         complete = True
         for path in sorted(self._points_dir().glob("*.jsonl")):
             try:
-                available = [point for point in self.read_points(path.stem)
-                             if point.availability != EXPIRED]
-                retained.extend(available[:POINT_LIMIT_PER_SESSION])
-                for point in available[POINT_LIMIT_PER_SESSION:]:
+                rows = self._read_index(path.stem)
+                if path.stem in self._torn_tails:
+                    # 未登记完整的捕获可能仍引用材料，等索引修复后再回收。
+                    complete = False
+                    continue
+                if active:
+                    active_blobs.update(_indexed_blobs(rows, active))
+                available = sorted(
+                    (point for point in _points_from_rows(
+                        rows, self._blob_size, fallback_blobs=fallback_blobs)
+                     if point.availability != EXPIRED),
+                    key=lambda point: (point.created_at, point.point_id), reverse=True,
+                )
+                pinned = [point for point in available if point.point_id in active]
+                others = [point for point in available if point.point_id not in active]
+                slots = max(0, POINT_LIMIT_PER_SESSION - len(pinned))
+                retained.extend(pinned)
+                retained.extend(others[:slots])
+                for point in others[slots:]:
                     self._mark_availability(path.stem, point.point_id, EXPIRED)
             except (OSError, RestoreStoreError) as exc:
                 # 读不出的索引不等于没有引用: 此时回收 blob 会把仍被引用的内容删掉,
                 # 故放弃本次回收, 只如实告警 (逐出判定也不完整, 一并放弃)。
                 complete = False
                 warnings.append(f"{path}: {exc}")
-            else:
-                if path.stem in self._torn_tails:
-                    # 尾部中断的捕获可能引用了尚未登记的材料; 与索引不可读同口径,
-                    # 本轮不回收 blob, 待下一次成功写入修复索引后恢复回收。
-                    complete = False
         if not complete:
             for stale in sorted(self._points_dir().glob(".tmp-*")):
                 self._delete_own_file(stale, warnings)
@@ -632,11 +661,10 @@ class RestoreStore:
         # C3 约束的是工作区 blob 总量, 而按各点 total_bytes 累加会把被 N 个点共享的
         # blob 重复计费, 于是远未到限额就逐出 (全共享时逐出更不释放任何字节)。
         retained.sort(key=lambda point: (point.created_at, point.point_id))
-        counts: dict[str, int] = {}
-        sizes: dict[str, int] = {}
+        counts = dict.fromkeys(active_blobs, 1)
+        sizes = {sha: self._blob_size(sha) or 0 for sha in active_blobs}
         point_blobs = {
-            point.point_id: (self._inflight_blobs(point.session_id, point.point_id)
-                             if point.point_id == protected else _point_blobs(point))
+            point.point_id: _point_blobs(point).union(fallback_blobs.get(point.point_id, ()))
             for point in retained
         }
         for point in retained:
@@ -648,7 +676,7 @@ class RestoreStore:
         for point in retained:
             if total <= BLOB_TOTAL_LIMIT_BYTES:
                 break
-            if point.point_id == protected:
+            if point.point_id in active:
                 continue
             try:
                 self._mark_availability(point.session_id, point.point_id, EXPIRED)
@@ -681,14 +709,30 @@ class RestoreStore:
                   "availability": state}
         self._append_row(marker)
 
-    def _inflight_blobs(self, session_id: str, point_id: str | None) -> set[str]:
-        # 预行还未结算时，之前成功发布的 after 仍可能是 not_written 后的回退目标。
-        # 请求收尾前保留该点所有行引用，避免捕获下一次修改时提前回收它。
-        return {
-            sha for row in self._read_index(session_id) if row["point_id"] == point_id
-            for entry in row["entries"]
-            for sha in (entry["before_sha256"], entry["after_sha256"]) if sha is not None
-        }
+    def _active_points(self, warnings: list[str] | None = None) -> dict[str, str]:
+        """工作区锁内探测请求期点锁；进程退出后 OS 自动解除点锁。"""
+        active: dict[str, str] = {}
+        for path in self._points_dir().glob(".active-*"):
+            session_id, _, point_id = path.name.removeprefix(".active-").partition(".")
+            if not point_id or not _SESSION_ID.fullmatch(session_id):
+                continue
+            self._check_own(path)
+            try:
+                fd = _lock_file(path, wait=False)
+            except RestoreStoreError:
+                active[point_id] = session_id
+            else:
+                _unlock_file(fd)
+                if warnings is not None:
+                    self._delete_own_file(path, warnings)
+        return active
+
+    def _fits_with_active_points(self, blobs: set[str]) -> bool:
+        active = self._active_points()
+        point_ids = set(active)
+        for session_id in set(active.values()):
+            blobs.update(_indexed_blobs(self._read_index(session_id), point_ids))
+        return sum(self._blob_size(sha) or 0 for sha in blobs) <= BLOB_TOTAL_LIMIT_BYTES
 
     # ---- 存储细节 ----
 
@@ -841,6 +885,7 @@ class RestoreStore:
         try:
             raw = path.read_bytes()
         except FileNotFoundError:
+            self._torn_tails.discard(session_id)
             return []
         except OSError as exc:
             raise RestoreStoreError(f"cannot read the restore index {path}: {exc}") from exc
@@ -862,6 +907,8 @@ class RestoreStore:
             raise RestoreStoreError(f"unreadable restore index row: {path}; materials retained")
         if torn:
             self._note_torn_tail(session_id, path)
+        else:
+            self._torn_tails.discard(session_id)
         return rows
 
     def _note_torn_tail(self, session_id: str, path: Path) -> None:
@@ -917,7 +964,8 @@ def _index_row(context: _RequestContext, *, row: str, point_id: str, kind: str,
 
 
 def _points_from_rows(rows: list[dict], blob_size,
-                      interrupted: frozenset[str] = frozenset()) -> list[StoredPoint]:
+                      interrupted: frozenset[str] = frozenset(), *,
+                      fallback_blobs: dict[str, set[str]] | None = None) -> list[StoredPoint]:
     """按 point_id 聚合: 同(点,路径)取最后一行, not_written 结算行的条目不出现.
 
     interrupted 是尚未补记落盘的收尾来源标记所在点: 这些点的来源强制标 interrupted,
@@ -986,6 +1034,13 @@ def _points_from_rows(rows: list[dict], blob_size,
                     winerror = row["winerror"]
                 if row["row"] == ROW_SETTLE and row["commit_state"] == "committed":
                     confirmed[key] = entry
+        if fallback_blobs is not None:
+            # 另一实例也能从索引看出尚未确定的发布。若它结算为 not_written，
+            # 可见条目将回到最近一次已提交版本；回收时须计入这份材料。
+            fallback_blobs[point_id] = {
+                entry.after_sha256 for key, entry in confirmed.items()
+                if entry_state[key] == "unknown" and entry.after_sha256 is not None
+            }
         ordered = tuple(entries.values())[:MAX_ENTRIES_PER_POINT]
         # 尚未补记落盘的收尾标记 (标记写失败): 索引缺行不得让中断读成已完成。
         if point_id in interrupted:
@@ -1024,12 +1079,20 @@ def _points_from_rows(rows: list[dict], blob_size,
     return points
 
 
-def _point_blobs(point: StoredPoint) -> tuple[str, ...]:
+def _indexed_blobs(rows: list[dict], point_ids: set[str]) -> set[str]:
+    # 一个请求可在未写入后用同一份 before 重试；请求期保留索引行中的材料。
+    return {
+        sha for row in rows if row["point_id"] in point_ids for entry in row["entries"]
+        for sha in (entry["before_sha256"], entry["after_sha256"]) if sha is not None
+    }
+
+
+def _point_blobs(point: StoredPoint) -> set[str]:
     """该点引用的 distinct blob (before/after 去重), 供保留用量与回收判定."""
-    return tuple({
+    return {
         sha for entry in point.entries
         for sha in (entry.before_sha256, entry.after_sha256) if sha is not None
-    })
+    }
 
 
 def _point_commit_state(group: list[dict]) -> str:
