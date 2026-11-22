@@ -14,11 +14,14 @@ import asyncio
 import base64
 import difflib
 import hashlib
+import io
 import json
+import re
 import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from itertools import zip_longest
 from pathlib import Path
 
 from cicada.core.cancel import CancelToken
@@ -1113,7 +1116,7 @@ def _changes(
             after_sha256=after_sha,
             binary=_is_binary(before_bytes) or _is_binary(after_bytes),
             bom_changed=_has_bom(before_bytes) != _has_bom(after_bytes),
-            newline_changed=_newline_style(before_bytes) != _newline_style(after_bytes),
+            newline_changed=_newline_changed(before_bytes, after_bytes),
         ))
     return tuple(changes)
 
@@ -1144,15 +1147,18 @@ def _diff_block(
     before = files.get(change.relative_path)
     before_bytes = before.data if before is not None else b""
     after_bytes = final_bytes.get(change.relative_path, b"")
+    show_line_endings = False
     if change.newline_changed:
+        before_style = _newline_style(before_bytes)
+        after_style = _newline_style(after_bytes)
         lines.append(
-            f"--- line endings: {_newline_style(before_bytes)} -> "
-            f"{_newline_style(after_bytes)}")
+            f"--- line endings: {before_style} -> {after_style}")
+        show_line_endings = "+" in before_style or "+" in after_style
     before_text = before_bytes.decode("utf-8-sig")
     after_text = after_bytes.decode("utf-8-sig")
     lines.extend(difflib.unified_diff(
-        _diff_lines(before_text),
-        _diff_lines(after_text),
+        _diff_lines(before_text, show_endings=show_line_endings),
+        _diff_lines(after_text, show_endings=show_line_endings),
         fromfile=f"a/{change.relative_path}",
         tofile=f"b/{change.relative_path}",
         lineterm="",
@@ -1161,11 +1167,18 @@ def _diff_block(
 
 
 _NO_NEWLINE_MARKER = "\\ No newline at end of file"
+_LINE_ENDING_LABELS = {"\r\n": " [CRLF]", "\n": " [LF]", "\r": " [CR]", "": ""}
 
 
-def _diff_lines(text: str) -> list[str]:
-    """末尾换行也参与差异: 缺结尾换行时追加标准标记行, 与还原预览同口径."""
-    lines = text.splitlines(keepends=False)
+def _diff_lines(text: str, *, show_endings: bool) -> list[str]:
+    """混合换行用逐行标记供 diff 比较，缺结尾换行时沿用标准标记。"""
+    if show_endings:
+        lines = []
+        for line in io.StringIO(text, newline=""):
+            content = line.rstrip("\r\n")
+            lines.append(content + _LINE_ENDING_LABELS[line[len(content):]])
+    else:
+        lines = text.splitlines(keepends=False)
     if text and not text.endswith(("\n", "\r")):
         lines.append(_NO_NEWLINE_MARKER)
     return lines
@@ -1187,11 +1200,7 @@ def _has_bom(data: bytes) -> bool:
 
 
 def _newline_style(data: bytes) -> str:
-    """换行事实: 出现的换行种类 (混合单列) 与是否以换行结束.
-
-    只比较种类会漏掉"删除末尾换行"和"LF/CRLF 混用程度变化"; 这两种都属于
-    newline_changed, 交付工件必须能指出可读差异。
-    """
+    """概述换行种类与是否以换行结束。"""
     rest = data.replace(b"\r\n", b"")
     kinds: list[str] = []
     if b"\r\n" in data:
@@ -1204,6 +1213,23 @@ def _newline_style(data: bytes) -> str:
         return "none"
     ending = "final" if data.endswith((b"\r", b"\n")) else "no-final"
     return "+".join(kinds) + ":" + ending
+
+
+_LINE_ENDING_BYTES = re.compile(rb"\r\n|\n|\r")
+
+
+def _newline_changed(before: bytes, after: bytes) -> bool:
+    before_style = _newline_style(before)
+    if before_style != _newline_style(after):
+        return True
+    if "+" not in before_style:
+        return False
+    return any(
+        old is None or new is None or old[0] != new[0]
+        for old, new in zip_longest(
+            _LINE_ENDING_BYTES.finditer(before), _LINE_ENDING_BYTES.finditer(after),
+        )
+    )
 
 
 def verification_plugin(plan: VerificationPlan) -> PluginDefinition:

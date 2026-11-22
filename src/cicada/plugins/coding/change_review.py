@@ -215,18 +215,18 @@ class ChangeReview:
                               for suffix in (b"clean", b"process"))
         return hashlib.sha256(config + b"\0" + attrs).hexdigest(), active
 
-    def _included(self, path: str) -> bool:
+    def _included(self, path: str, *, untracked: bool) -> bool:
         parts = path.split("/")
         folded = [part.casefold() for part in parts]
         if any(part in DEFAULT_EXCLUSIONS for part in folded[:-1]):
             return False
-        # Cicada 自己的跨卷发布暂存材料不属于用户变更证据。
-        if any(is_internal_staging_part(part) for part in folded[:-1]):
+        # Git diff 中的条目（含暂存删除）有跟踪依据，保留同名路径。
+        if untracked and any(is_internal_staging_part(part) for part in folded[:-1]):
             return False
         _, _, directory = self._inventory._inspect_path(parts)
         # 删除目录中的默认排除路径同样不纳入正文。
         if directory and (folded[-1] in DEFAULT_EXCLUSIONS
-                          or is_internal_staging_part(folded[-1])):
+                          or (untracked and is_internal_staging_part(folded[-1]))):
             return False
         return True
 
@@ -302,7 +302,7 @@ class ChangeReview:
                     previous = aliases.setdefault(path.casefold(), (path, status))
                     if previous[0] != path and {previous[1], status} != {"D", "A"}:
                         raise GitIOError("alias_conflict", "case-insensitive path aliases")
-                    if not self._included(path):
+                    if not self._included(path, untracked=group == "untracked"):
                         continue
                     if status not in _KINDS:
                         raise GitIOError("invalid_metadata", "unsupported Git status")

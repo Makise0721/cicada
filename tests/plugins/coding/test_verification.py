@@ -801,6 +801,45 @@ async def test_trailing_newline_removal_is_a_readable_diff(repo):
     assert "-> lf:no-final" in body
 
 
+async def test_mixed_newline_swap_identifies_the_affected_lines(repo):
+    path = repo / "sample.py"
+    path.write_bytes(b"value = 1\r\nother = 2\ntail = 3\n")
+    verifier = await initialized(repo, passing())
+    path.write_bytes(b"value = 1\nother = 2\r\ntail = 3\n")
+    evidence = await verifier.finalize(CancelToken())
+    assert evidence.complete is True, evidence.error
+    (change,) = evidence.changes
+    assert change.newline_changed
+    body = evidence.artifact_path.read_text(encoding="utf-8")
+    assert "-value = 1 [CRLF]" in body and "+value = 1 [LF]" in body
+    assert "-other = 2 [LF]" in body and "+other = 2 [CRLF]" in body
+
+
+async def test_staging_directory_collision_keeps_tracked_changes_visible(repo):
+    from cicada.plugins.coding.change_review import ChangeReview
+
+    staging = repo / (".cicada-mutation-" + "a" * 32)
+    staging.mkdir()
+    source = staging / "source.py"
+    relative_path = source.relative_to(repo).as_posix()
+    source.write_bytes(b"value = 1\n")
+    git(repo, "add", relative_path)
+    git(repo, "commit", "-q", "-m", "tracked staging-name collision")
+    verifier = await initialized(repo, passing())
+    source.write_bytes(b"value = 2\n")
+    (staging / "old.bak").write_bytes(b"internal material")
+    evidence = await verifier.finalize(CancelToken())
+    assert evidence.complete is True, evidence.error
+    assert [change.relative_path for change in evidence.changes] == [relative_path]
+
+    review = ChangeReview(Workspace.create(repo))
+    observation = await review.capture("staging-collision", CancelToken())
+    assert [(item.group, item.relative_path) for item in observation.items] == [("unstaged", relative_path)]
+    git(repo, "rm", "-f", relative_path)
+    observation = await review.capture("staging-collision-delete", CancelToken())
+    assert [(item.group, item.relative_path) for item in observation.items] == [("staged", relative_path)]
+
+
 async def test_dirty_start_is_the_baseline_and_is_not_reset(repo):
     # 启动时已有未提交改动: 基线用真实内容, 不自动重置用户工作; 之后的改动才是变更。
     # write_text 在 Windows 落 CRLF, 因此断言以磁盘真实 bytes 为准。

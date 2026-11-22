@@ -63,7 +63,8 @@ async def test_inventory_excludes_internal_staging_material(tmp_path):
     lookalike.mkdir()
     (lookalike / "notes.txt").write_text("user", encoding="utf-8")
     (tmp_path / "src.py").write_text("x", encoding="utf-8")
-    git(tmp_path, "add", ".")
+    # 模拟发布后遗留的未跟踪材料，同时让正常用户文件进入 Git 索引。
+    git(tmp_path, "add", lookalike.name, "src.py")
     inventory = await GitInventory(Workspace.create(tmp_path)).list_files(CancelToken())
     assert inventory.paths == (".cicada-mutation-not-a-marker/notes.txt", "src.py")
     assert inventory.excluded_count == 1

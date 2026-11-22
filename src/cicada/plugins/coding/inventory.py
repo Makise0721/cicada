@@ -194,11 +194,12 @@ class GitInventory:
             if any(p.casefold() in DEFAULT_EXCLUSIONS for p in parts[:-1]):
                 excluded += 1
                 continue
-            if any(is_internal_staging_part(p) for p in parts[:-1]):
+            if not modes[path] and any(is_internal_staging_part(p) for p in parts[:-1]):
                 excluded += 1
                 continue
             exists, reparse, directory = self._inspect_path(parts)
-            if directory and parts[-1].casefold() in DEFAULT_EXCLUSIONS:
+            if directory and (parts[-1].casefold() in DEFAULT_EXCLUSIONS
+                              or (not modes[path] and is_internal_staging_part(parts[-1]))):
                 excluded += 1
                 continue
             entries.append(InventoryEntry(path, tuple(sorted(modes[path])), exists, reparse,
