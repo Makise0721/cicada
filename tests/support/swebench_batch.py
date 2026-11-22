@@ -408,8 +408,7 @@ async def child(config_path):
     session.subscribe(log)
     diagnostics = {"watch": {}, "streams": []}
     text = batch_task_message(config)
-    facts = {}
-    cancel_source: str | None = None
+    facts = {"finalization_state": "unconfirmed", "diagnostics": diagnostics}
     try:
         with patch.object(GoModel, "stream", lifecycle.observe_model_stream(GoModel.stream, remote, diagnostics)):
             task = asyncio.create_task(session.execute(text))
@@ -417,30 +416,26 @@ async def child(config_path):
             try:
                 outcome = await task
             except asyncio.CancelledError:
-                # 取消来源进事实: 额度耗尽/父进程停止经 watcher 触发, 但调试时不能靠猜。
-                watch = diagnostics.get("watch") or {}
-                if watch.get("stop_seen"):
-                    cancel_source = "parent-stop"
-                elif watch.get("failures"):
-                    cancel_source = "watch-unreachable"
-                else:
-                    cancel_source = "unattributed"
+                facts.update(finalization_state="cancelled", cancelled=True, delivery=None,
+                             cancel_source=diagnostics["watch"].get("cancel_source", "unattributed"))
                 raise
             finally:
                 watcher.cancel()
                 await asyncio.gather(watcher, return_exceptions=True)
-        facts.update(exit_code=outcome.exit_code, stop_reason=outcome.result.stop_reason,
+        facts.update(finalization_state="completed", exit_code=outcome.exit_code,
+                     stop_reason=outcome.result.stop_reason,
                      delivery=None if outcome.decision is None else asdict(outcome.decision),
-                     completed_events=log.completed, diagnostics=diagnostics,
+                     completed_events=log.completed,
                      model_elapsed_s=sum(c.elapsed_s for c in outcome.result.model_calls),
                      prompt_sha256=info.prompt_sha256, prompt_version=info.version)
+        source = diagnostics["watch"].get("cancel_source")
+        if source is not None:
+            facts.update(cancelled=True, cancel_source=source)
     finally:
-        if cancel_source is not None:
-            # 终局未确认: 没有完整 outcome/delivery 时明确记录取消来源与本地收尾状态;
-            # 不把"缺少判定"写成一次明确的 not-delivered。
-            facts.update(cancelled=True, cancel_source=cancel_source, delivery=None)
-        await lifecycle.close_process(session, log, facts)
-        write_json(root / "process-1-facts.json", facts)
+        try:
+            await lifecycle.close_process(session, log, facts)
+        finally:
+            write_json(root / "process-1-facts.json", facts)
     return facts
 
 
@@ -661,6 +656,7 @@ async def run_task(manifest, task, root, *, offline, credential, admission, max_
         facts.update(container_cleanup=supervisor.cleanup_registered(), calls=budget.calls,
                      checks=grades, physical_sends=gate.handoffs, cost_cny=None,
                      elapsed_s=time.monotonic() - started, stop_reason=broker.stop_reason,
+                     network_sealed_reason=gate.network_sealed_reason,
                      sealed_reason=budget.sealed_reason,
                      transport_observations=[asdict(o) for o in gate.observations.values()])
         if any(c["outcome"] == "uncertain" for c in facts["container_cleanup"]):

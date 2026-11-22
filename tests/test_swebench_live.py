@@ -104,7 +104,13 @@ def test_go_broker_uses_frozen_route_and_stops_at_physical_send_limit(tmp_path):
             gate.confirm(headers["X-Call-Id"], StreamDone("stop", metrics=ModelMetrics(100, 10)))
             with pytest.raises(AttemptBudgetError, match="physical call budget"):
                 await broker.dispatch("/model", body)
-            assert broker.stop_reason == "budget-exhausted"
+            assert broker.budget_exhausted
+            assert not json.loads((await broker.dispatch("/state", b""))[2])["stopped"]
+            # 拒发没有产生关联 ID，子端会随即通知父端封口。
+            await broker.dispatch("/seal", b'{"reason":"ambiguous call correlation"}')
+            with pytest.raises(AttemptBudgetError, match="budget exhausted"):
+                await broker.dispatch("/model", body)
+            assert not broker.stopped
             assert gate.handoffs == 1
             assert budget.calls[0]["state"] == "complete"
             assert seen == [(MODEL["base_url"] + "/chat/completions", "frozen-session", "Bearer parent-only-key")]
@@ -125,7 +131,7 @@ def test_broker_distinguishes_local_refusal_from_transport_failure(tmp_path):
         try:
             with pytest.raises(AttemptBudgetError, match="remaining allowance"):
                 await broker.dispatch("/model", _body())
-            assert broker.stop_reason == "budget-exhausted"
+            assert broker.budget_exhausted and not broker.stopped
             assert gate.handoffs == 0
         finally:
             await broker.close()
@@ -501,6 +507,7 @@ def test_supervisor_seals_before_cancel_and_confirms_os_exit(tmp_path, monkeypat
             facts = await _supervise_child({"child_root": str(tmp_path), "phase": PROCESS_1},
                 tmp_path / "config.json", broker, time.monotonic() - 1)
             assert facts["timed_out"] and facts["os_exit_confirmed"]
+            assert facts["finalization_state"] == "unconfirmed"
             assert events[0] == "sealed" and events[-1] == "close"
             assert gate.handoffs == 0 and gate.budget.sealed_reason
         finally:
@@ -587,6 +594,17 @@ def test_watch_tolerates_transient_state_failures_and_obeys_stop(tmp_path):
 
         broker.dispatch = dispatch  # type: ignore[method-assign]
         try:
+            external = asyncio.create_task(asyncio.sleep(30))
+            external_diagnostics: dict = {}
+            state["fail"] = 1
+            watcher = asyncio.create_task(
+                watch_parent(endpoint, broker.token, external, external_diagnostics))
+            assert await _until(lambda: external_diagnostics.get("watch", {}).get("failures") == 1)
+            external.cancel()
+            await asyncio.gather(watcher, external, return_exceptions=True)
+            assert external.cancelled()
+            assert "cancel_source" not in external_diagnostics["watch"]
+
             task = asyncio.create_task(asyncio.sleep(30))
             diagnostics: dict = {}
             state["fail"] = WATCH_MAX_FAILURES - 1
@@ -601,6 +619,7 @@ def test_watch_tolerates_transient_state_failures_and_obeys_stop(tmp_path):
             assert task.cancelled()
             assert diagnostics["watch"]["failures"] == WATCH_MAX_FAILURES
             assert diagnostics["watch"]["stop_seen"] is False
+            assert diagnostics["watch"]["cancel_source"] == "watch-unreachable"
             # 失败形态必须可读 (首题"不知道是超时还是别的 httpx 错误"的盲点)。
             assert diagnostics["watch"]["last_failure"].startswith("KeyError")
 
@@ -613,7 +632,7 @@ def test_watch_tolerates_transient_state_failures_and_obeys_stop(tmp_path):
             assert stopped_task.cancelled()
             # 新的 watcher 实例从零起算: total_failures 不跨实例累计。
             assert stopped_diagnostics["watch"] == {"stop_seen": True, "failures": 0,
-                                                    "total_failures": 0}
+                                                    "total_failures": 0, "cancel_source": "parent-stop"}
         finally:
             await broker.close()
             gate.budget.release()

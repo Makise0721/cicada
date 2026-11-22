@@ -129,6 +129,8 @@ class Broker:
             self.stop("run-timeout-or-stopped")
             raise AttemptBudgetError("production deadline reached")
         if route == "/model":
+            if self.budget_exhausted:
+                raise AttemptBudgetError("attempt budget exhausted; model send refused")
             if self.checking:
                 self.record("model-refused", reason="check-in-flight")
                 raise AttemptBudgetError("model send overlaps a check")
@@ -171,12 +173,10 @@ class Broker:
                 self.record("model-failed", detail=type(exc).__name__ + ": " + str(exc)[:200],
                             gate_sealed=self.gate.network_sealed_reason)
                 if isinstance(exc, AttemptBudgetError):
-                    if (self.gate.network_sealed_reason == "attempt-budget-refused"
-                            and self.gate.budget.sealed_reason in (
-                                "physical-call-limit", "call limit reached", "amount limit reached")):
-                        reason = "budget-exhausted"
-                    else:
-                        reason = "model-request-refused"
+                    if self.budget_exhausted:
+                        self.record("network-sealed", reason="budget-exhausted")
+                        raise  # gate 已拒发，留出剩余时间完成本地收尾
+                    reason = "model-request-refused"
                 elif isinstance(exc, httpx.TransportError):
                     reason = "model-transport-failed"
                 else:
@@ -202,7 +202,9 @@ class Broker:
             return 200, {}, b"{}"
         if route == "/seal":
             self.record("seal")
-            self.stop("child-sealed")
+            # 额度拒发没有产生关联 ID；子端看到零关联时的封口不升级成硬停止。
+            if not (self.budget_exhausted and json.loads(body).get("reason") == "ambiguous call correlation"):
+                self.stop("child-sealed")
             return 200, {}, b"{}"
         if route == "/check":
             if self.checking or self.gate.active_call_id is not None:
@@ -241,6 +243,12 @@ class Broker:
             finally:
                 self.checking = False
         raise AttemptBudgetError("unknown broker operation")
+
+    @property
+    def budget_exhausted(self) -> bool:
+        return (self.gate.network_sealed_reason == "attempt-budget-refused"
+                and self.gate.budget.sealed_reason in (
+                    "physical-call-limit", "call limit reached", "amount limit reached"))
 
     def stop(self, reason):
         first = self.stop_reason is None
@@ -332,7 +340,7 @@ class RemoteGate(httpx.AsyncBaseTransport):
 
     def seal(self, reason):
         self.seal_network(reason)
-        self._post("/seal", {})
+        self._post("/seal", {"reason": reason})
 
     def confirm(self, call_id, terminal):
         self._post("/confirm", {"call_id": call_id,
@@ -364,6 +372,11 @@ async def watch_parent(endpoint: str, token: str, task, diagnostics: dict | None
     """
     failures = 0
     total_failures = 0
+
+    def cancel_from_watch(source: str) -> None:
+        if not task.cancelling() and task.cancel() and diagnostics is not None:
+            diagnostics["watch"]["cancel_source"] = source
+
     async with httpx.AsyncClient(trust_env=False, timeout=WATCH_TIMEOUT_S) as client:
         while not task.done():
             try:
@@ -380,7 +393,7 @@ async def watch_parent(endpoint: str, token: str, task, diagnostics: dict | None
                         "last_failure": type(exc).__name__ + ": " + str(exc)[:200],
                         "at": round(time.time(), 3)}
                 if failures >= WATCH_MAX_FAILURES:
-                    task.cancel()
+                    cancel_from_watch("watch-unreachable")
                     return
             else:
                 if failures and diagnostics is not None:
@@ -391,7 +404,7 @@ async def watch_parent(endpoint: str, token: str, task, diagnostics: dict | None
                     if diagnostics is not None:
                         diagnostics["watch"] = {"stop_seen": True, "failures": 0,
                                                 "total_failures": total_failures}
-                    task.cancel()
+                    cancel_from_watch("parent-stop")
                     return
             await asyncio.sleep(WATCH_INTERVAL_S)
 
@@ -428,6 +441,10 @@ async def _child(config_path: Path, diagnostics: dict | None = None) -> dict:
                                                diagnostics))
     try:
         result = await task
+        result["finalization_state"] = "completed"
+        source = diagnostics["watch"].get("cancel_source")
+        if source is not None:
+            result.update(cancelled=True, cancel_source=source)
         result["process_ledger"] = lifecycle._ledger_facts(ledger)
         result["pid"] = os.getpid()
         result["diagnostics"] = diagnostics
@@ -475,6 +492,7 @@ async def _supervise_child(config, config_path, broker, deadline):
             raise AttemptBudgetError("child termination is unconfirmed")
         facts_path = Path(config["child_root"]) / (config["phase"] + "-facts.json")
         facts = load_json(facts_path) if facts_path.is_file() else {}
+        facts.setdefault("finalization_state", "unconfirmed")
         facts.update({"pid": child.pid, "os_exit_code": code,
                       "os_exit_confirmed": True, "timed_out": timeout})
         return facts
@@ -817,14 +835,12 @@ def main():
             facts = asyncio.run(_child(args.config, diagnostics))
             code = 0
         except BaseException as exc:
-            facts, code = {"error_type": type(exc).__name__, "error_detail": str(exc)[:300]}, 2
+            facts, code = {"error_type": type(exc).__name__, "error_detail": str(exc)[:300],
+                           "finalization_state": "unconfirmed"}, 2
             if isinstance(exc, asyncio.CancelledError):
-                # watcher 取消时记录来源: 父进程停止 (如额度封印) / 存活轮询失败 / 其他。
-                watch = diagnostics.get("watch") or {}
-                facts.update(cancelled=True, cancel_source=(
-                    "parent-stop" if watch.get("stop_seen")
-                    else "watch-unreachable" if watch.get("failures")
-                    else "unattributed"))
+                facts.update(cancelled=True, finalization_state="cancelled",
+                             cancel_source=diagnostics["watch"].get("cancel_source", "unattributed"))
+            facts.update(diagnostics.get("local_close", {}))
             traceback.print_exc()
     facts.setdefault("diagnostics", diagnostics)
     write_json(child_root / (config["phase"] + "-facts.json"), facts)
