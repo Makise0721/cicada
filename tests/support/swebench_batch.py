@@ -382,6 +382,7 @@ async def child(config_path):
     from cicada.plugins.coding.verification_contracts import CheckDefinition, VerificationPlan
     from cicada.plugins.openai_chat.opencode_go import GoConfig, GoModel
     from cicada.runtime.plugin import PluginDefinition
+    from cicada.workspace_overview import collect_workspace_overview
 
     config = load_json(config_path)
     root, workspace = Path(config["child_root"]), Path(config["workspace"])
@@ -399,11 +400,13 @@ async def child(config_path):
                                         config.get("repo_tests"))
     plan = VerificationPlan(generate_verification_run_id(), workspace,
         (CheckDefinition("check-1", command, LIMITS["check_seconds"]),))
+    overview = collect_workspace_overview(workspace) if config.get("workspace_overview", True) else ""
     session = await open_application(ApplicationConfig(workspace, prompt, info,
         PluginDefinition(name="batch-go", setup=setup, provides=frozenset({"model"})),
         plan=plan, max_turns=50, model_label=MODEL["model"], persistence=None,
         budget=BudgetConfig(MODEL["num_ctx"], MODEL["max_tokens"]),
-        runtime_dir=root / "runtime"))
+        runtime_dir=root / "runtime",
+        workspace_overview=overview))
     log = lifecycle._EventLog()
     session.subscribe(log)
     diagnostics = {"watch": {}, "streams": []}
@@ -628,6 +631,8 @@ async def run_task(manifest, task, root, *, offline, credential, admission, max_
                   "repo_tests": manifest.get("repo_tests")}
         if "system_prompt" in manifest:
             config["system_prompt"] = manifest["system_prompt"]
+        if manifest.get("request_comparison"):
+            config["workspace_overview"] = False
     except (Exception, asyncio.CancelledError) as exc:
         # 准备段 (封印/克隆/参考解/评分装配) 失败也必须留任务级失败档案; 运行段由下方 finally 落盘。
         facts.update(failure_type=type(exc).__name__, elapsed_s=time.monotonic() - attempt_started)

@@ -298,6 +298,13 @@ def test_failure_excerpt_keeps_only_missing_assertion_lines():
     assert bridge.extract_failure_excerpt(long_name, [long_node]) == [
         {"test": long_node, "reason": "AssertionError: assert equals failed"}]
 
+    # stdout 混入 NUL 字节时清理后再提取, 不破坏行首匹配且不泄露 \x00。
+    with_nul = (
+        "\x00FAILED tests/unit/x.py::TestCls::test_nul - AssertionError: bad\x00value\n"
+    )
+    assert bridge.extract_failure_excerpt(with_nul, ["tests/unit/x.py::TestCls::test_nul"]) == [
+        {"test": "tests/unit/x.py::TestCls::test_nul", "reason": "AssertionError: badvalue"}]
+
 
 def test_required_tests_v2_excerpt_is_bounded_and_keeps_raw_logs_private(tmp_path):
     names = ["test/units/x.py::test_a"]

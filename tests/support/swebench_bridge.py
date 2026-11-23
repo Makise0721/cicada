@@ -424,7 +424,7 @@ def extract_failure_excerpt(stdout_text: str, missing: list[str],
     此时退回该测试 traceback 段内最后一条 ``E   ...`` 行。只取 missing 里的条目,
     每条一行、截断, 不含 traceback 正文、源码或路径上下文。
     """
-    text = stdout_text or ""
+    text = (stdout_text or "").replace("\x00", "")
     wanted = list(dict.fromkeys(missing))
     reasons: dict[str, str] = {}
     for match in _SUMMARY_FAILED.finditer(text):
