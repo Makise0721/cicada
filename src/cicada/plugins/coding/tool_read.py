@@ -44,13 +44,11 @@ class ReadTool:
         return ToolSpec(
             name="read",
             description=(
-                "读取 UTF-8 文本文件的行切片. path 支持相对 workspace 与绝对路径; "
-                "offset 为 1 起始行号. 输出以来源头开始 "
-                "(canonical 绝对路径/实际行范围/总行数), 正文行带行号前缀, "
-                "结尾 footer 给出截断状态、原因与 next_offset 续读; "
-                "最终输出 (头/正文/footer) 不超过 50 KiB UTF-8, 超长单行只返回部分字符 "
-                "并以 partial 标记 + powershell 字节读取提示说明. "
-                "成功读取会为后续 edit 登记该文件的进程内版本依据."
+                "Read a line slice of a UTF-8 text file (workspace-relative or absolute path). "
+                "offset is a 1-based line number; limit caps lines returned (up to 2000). "
+                "Output includes source path, line range, total_lines, numbered lines, and a "
+                "truncation footer with next_offset; capped at 50 KiB UTF-8. "
+                "A successful read registers the file version required by edit/write."
             ),
             parameters={
                 "type": "object",

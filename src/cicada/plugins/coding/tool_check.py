@@ -29,15 +29,10 @@ class CheckTool:
         return ToolSpec(
             name=TOOL_NAME,
             description=(
-                "运行启动者指定的固定检查, 或查看当前检查状态. action=run 需要 check_id; "
-                "action=status 不接受 check_id. 模型不能提供或改写命令、cwd、timeout: "
-                "只有计划里声明的 check_id 可以运行, 其它值被拒绝. "
-                "run 会先捕获代码快照、原样执行该检查、再捕获快照: 退出码 0 且输出完整终结、"
-                "前后快照一致才是 passed; 正常非零且终结完整是 failed; 超时、取消、启动失败、"
-                "输出未 EOF、快照不可用或代码在检查中被改动都是 blocked. "
-                "代码变化后旧回执变 stale, 最新一次尝试取代旧结果; freshness 为 "
-                "current/stale/unknown, action=status 给出当前 freshness 与不能交付的原因. "
-                "结果 content 有界 (≤16 KiB), 完整回执与输出工件在 details."
+                "Run a launcher-declared verification check (action=run with check_id) or "
+                "inspect check freshness and delivery blockers (action=status without check_id). "
+                "Commands, working directory, and timeouts are fixed by the launcher. "
+                "Any code change marks prior receipts stale; output is capped at 16 KiB."
             ),
             parameters={
                 "type": "object",

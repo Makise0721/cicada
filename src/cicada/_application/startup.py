@@ -26,6 +26,7 @@ from cicada.persistence.contracts import (
 )
 from cicada.process_activity import ActivityCoordinator, ProcessActivityWrapper
 from cicada.run_policy import HistoricalProjection, verification_policy
+from cicada.workspace_overview import WorkspaceOverviewPolicy
 from cicada.plugins.session_store import (
     SESSION_CATALOG_CAPABILITY,
     SessionCatalogReader,
@@ -336,6 +337,10 @@ async def open_application(
             model = policy_state["model_route"]
         if budget_config is not None:
             model = _make_budget_policy(model, binding)
+        if config.workspace_overview:
+            # 位于 BudgetPolicy 上游、RunPolicy 下游: 计量覆盖完整 system_prompt,
+            # 且固定后缀不破坏前缀缓存与 LaunchIdentity.prompt_sha256
+            model = WorkspaceOverviewPolicy(model, config.workspace_overview)
         if plan is not None:
             service = runtime.capability(VERIFICATION_CAPABILITY)
             model = verification_policy(model, service, history=history_projection)

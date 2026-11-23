@@ -38,12 +38,12 @@ class EditTool:
         return ToolSpec(
             name="edit",
             description=(
-                "对文件做批量精确替换. 已有文件必须先用 read 读取: 未读过会被拒绝, "
-                "读取后文件被改动也会因版本不一致被拒绝, 需重新 read. "
-                "全部 old_text 在原始内容上匹配且必须唯一; 任一编辑非法则整体不写入. "
-                "成功结果先给出 applied/路径/替换数/first_changed_line, 再附 unified diff; "
-                "总输出不超过 50 KiB UTF-8, 超限时完整 diff 写入用户级运行状态目录的唯一文件, "
-                "结果标 diff_truncated=true 并给出可 read 的路径."
+                "Apply atomic exact-match replacements to an existing UTF-8 file. "
+                "The file must be read first (and re-read if modified since). "
+                "Every old_text must match uniquely in the original content; if any edit is "
+                "invalid or overlaps, nothing is written. Returns a unified diff capped at "
+                "50 KiB UTF-8; oversized full diffs are written to a unique file in the "
+                "user-level runtime state directory."
             ),
             parameters={
                 "type": "object",

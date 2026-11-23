@@ -125,6 +125,7 @@ from cicada.prompting import (
     select_instructions_file,
 )
 from cicada.reporting import build_delivery_section, build_run_summary
+from cicada.workspace_overview import collect_workspace_overview
 from cicada.skills import (
     SkillCatalogError,
     SkillsError,
@@ -874,6 +875,7 @@ async def _run(args: argparse.Namespace, *, user_config_store: UserConfigStore |
         approval=args.approval,
         cost_control=cost_control,
         runtime_dir=workspace_state_dir(workspace),
+        workspace_overview=collect_workspace_overview(workspace),
     )
     if args.tui:
         assert run_tui_session_fn is not None

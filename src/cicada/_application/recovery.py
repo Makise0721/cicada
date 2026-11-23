@@ -33,13 +33,13 @@ def _tool_fingerprint(app: App, *, legacy_output_paths: bool = False) -> str:
         description = spec.description
         if legacy_output_paths and name == "edit":
             description = description.replace(
-                "写入用户级运行状态目录的唯一文件",
-                "写入 workspace 的 .cicada/outputs/ 唯一文件",
+                "written to a unique file in the user-level runtime state directory",
+                "written to a unique file in workspace .cicada/outputs/",
             )
         elif legacy_output_paths and name == "powershell":
             description = description.replace(
-                "超限时只保留有界 tail, 完整输出持续写入用户级运行状态目录下的工件 (最多 16 MiB).",
-                "超限时只保留有界 tail, 完整输出持续写入工作区 .cicada/outputs 下的工件 (最多 16 MiB).",
+                "written to an artifact in the user-level runtime state directory.",
+                "written to an artifact in workspace .cicada/outputs.",
             )
         specs.append({"name": spec.name, "description": description,
                       "parameters": spec.parameters})

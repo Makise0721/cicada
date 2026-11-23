@@ -32,11 +32,11 @@ class WriteTool:
         return ToolSpec(
             name="write",
             description=(
-                "以 UTF-8 全量写入文件, 自动创建父目录; 不继承已有文件的 BOM/换行约定. "
-                "新路径直接创建; 已有文件必须先用 read 读取, 未读或读取后被改动都会被拒绝, "
-                "需重新 read. 发布时若同名目标抢先出现, 不覆盖现有文件并报 create_conflict. "
-                "成功后该文件的版本依据更新, 可直接 edit; 结果以 [mutation=state] "
-                "给出真实提交事实 (not_written/committed/unknown)."
+                "Create or overwrite a file with UTF-8 content (parent directories are created "
+                "automatically; existing BOM/newline conventions are not preserved). "
+                "Existing files must be read first and not modified since; creation refuses "
+                "to overwrite a concurrent target. Returns [mutation=state] and refreshes the "
+                "file version on commit."
             ),
             parameters={
                 "type": "object",

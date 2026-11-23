@@ -79,6 +79,7 @@ from cicada.persistence.contracts import (
     validate_session_name,
 )
 from cicada.run_policy import HistoricalProjection, RunPolicy
+from cicada.workspace_overview import append_workspace_overview
 from cicada.file_completion import FileCompletionResult
 from cicada.plugins.coding.file_completion import FILE_COMPLETION_CAPABILITY
 from cicada.plugins.coding.change_review import REVIEW_TIMEOUT_S, ChangeReview
@@ -1778,13 +1779,18 @@ class ApplicationSession:
                     "check mode is configured without a RunPolicy instance; "
                     "the preflight budget estimate cannot be sourced"
                 )
-            system_prompt = run_policy.preflight_system_prompt(self._config.system_prompt)
+            system_prompt = append_workspace_overview(
+                run_policy.preflight_system_prompt(self._config.system_prompt),
+                self._config.workspace_overview,
+            )
             tail_allowance = (
                 math.ceil(run_policy.request_context_max_bytes / 3)
                 + config.message_template_overhead
             )
         else:
-            system_prompt = self._config.system_prompt
+            system_prompt = append_workspace_overview(
+                self._config.system_prompt, self._config.workspace_overview
+            )
             if self._cancel_token is not None and self._cancel_token.cancelled:
                 raise asyncio.CancelledError()
             report = policy.assess_preflight(ModelRequest(

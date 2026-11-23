@@ -65,6 +65,8 @@ class ApplicationConfig:
     approval: bool = False
     cost_control: CostLedger | None = None
     runtime_dir: Path | None = None
+    # 进程级静态工作区画像: 经投影附加到 system_prompt 尾部, 不进 prompt_sha256
+    workspace_overview: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.workspace, Path):
@@ -89,6 +91,8 @@ class ApplicationConfig:
             raise ValueError('cost_control must be a CostLedger or None')
         if self.runtime_dir is not None and not isinstance(self.runtime_dir, Path):
             raise ValueError('runtime_dir must be a Path or None')
+        if not isinstance(self.workspace_overview, str):
+            raise ValueError('workspace_overview must be a str')
         if self.persistence is not None:
             if not isinstance(self.persistence, PersistenceConfig):
                 raise ValueError("persistence must be a PersistenceConfig or None")

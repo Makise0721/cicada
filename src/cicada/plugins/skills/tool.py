@@ -39,10 +39,9 @@ class LoadSkillTool:
         return ToolSpec(
             name=LOAD_SKILL_TOOL_NAME,
             description=(
-                "按确切名称加载启动时冻结的 Skill 文档正文。名称必须来自系统提示中的目录; "
-                "不在目录中的手动专用 Skill 或未知名称都会被拒绝。返回内容包含来源 "
-                "(路径/基目录/原始字节 hash) 与完整正文; 加载不执行文档中的任何内容, "
-                "不改变工具权限, 不产生检查回执。"
+                "Load the body of a startup-frozen Skill by exact name from the catalog in "
+                "the system prompt. Unknown or manual-only skill names are rejected. "
+                "Loading is read-only and grants no extra tool permissions or check receipts."
             ),
             parameters={
                 "type": "object",

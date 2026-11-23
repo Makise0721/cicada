@@ -27,7 +27,7 @@ from cicada.skills import (
     catalog_prompt_section,
 )
 
-PROMPT_VERSION = "builtin:p4-v2"
+PROMPT_VERSION = "builtin:p4-v3"
 MAX_INSTRUCTIONS_BYTES = 16 * 1024
 
 DEFAULT_TOOLS = ("read", "edit", "write", "powershell", "glob", "grep", "outline")
@@ -153,16 +153,22 @@ def build_builtin_prompt(
         tool_lines,
         "",
         "How to work:",
-        "- Use the read tool to inspect actual files before changing anything; never guess at code.",
+        "- Prefer outline, glob, grep, and read over powershell for exploring the repo; "
+        "do not use powershell (Get-ChildItem, Select-String, Get-Content) to search or read files.",
+        "- Batch multiple independent read-only calls (outline, glob, grep, read) in a single turn "
+        "whenever you need to inspect several files or patterns.",
+        "- For large files, call outline first to see symbols and line ranges, then read the relevant "
+        "slice with offset/limit. Always read a file before editing it; never guess at code.",
         "- Read and edit results carry the source path and line range; when truncated, continue with "
         "the given next_offset (or the suggested command for a partially read long line) instead of "
         "assuming you saw the whole file.",
-        "- Use edit with exact, unique old_text matches; keep changes minimal and precise.",
-        "- Use glob to find files by name pattern and grep to search literal text by default; "
-        "set regex=true for line-based regular expressions. "
-        "their results report real paths and line numbers you can pass to read.",
-        "- Use the powershell tool for shell commands (Windows, PowerShell 7 syntax).",
-        "- After changing files, verify the result (re-read the file or run a check) before reporting.",
+        "- Use glob to locate files and grep to search content (regular expressions are enabled by "
+        "default; pass regex=false for literal matching). Their workspace-relative paths and line "
+        "numbers can be passed directly to read or outline.",
+        "- Use edit with exact, unique old_text matches; keep changes minimal, precise, and group "
+        "multiple edits to the same file in one call.",
+        "- Use powershell for running commands, builds, or tests (Windows, PowerShell 7 syntax).",
+        "- After changing files, verify the result (re-read the file or run tests/checks) before reporting.",
         "- Report what you actually did and observed; do not claim success without evidence.",
         "- Respond in the user's language.",
     ]
@@ -177,6 +183,10 @@ def build_builtin_prompt(
         lines.append(
             "- Run a declared check with the check tool (action=run, check_id); you cannot "
             "substitute your own command, working directory or timeout."
+        )
+        lines.append(
+            "- After your first coherent set of edits, run the required check promptly to get "
+            "real failure evidence and guide the next fix rather than burning turns on blind exploration."
         )
         lines.append(
             "- A passing check becomes stale as soon as any file changes afterwards; re-run the "
