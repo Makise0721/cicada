@@ -452,27 +452,37 @@ async def _child(config_path: Path, diagnostics: dict | None = None, *,
                                 diagnostics=diagnostics))
     watcher = asyncio.create_task(watch_parent(config["endpoint"], config["token"], task,
                                                diagnostics))
+    active_failure = False
     try:
         result = await task
         facts.update(result)
         facts["finalization_state"] = "completed"
-        source = diagnostics["watch"].get("cancel_source")
-        if source is not None:
-            facts.update(cancelled=True, cancel_source=source)
+        diagnostics.pop("completed_requests", None)
         return facts
+    except BaseException:
+        active_failure = True
+        raise
     finally:
         facts["process_ledger"] = lifecycle._ledger_facts(ledger)
         facts["pid"] = os.getpid()
         facts["diagnostics"] = diagnostics
         try:
-            watcher.cancel()
-            await asyncio.gather(watcher, return_exceptions=True)
+            try:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
+            except BaseException:
+                active_failure = True
+                raise
         finally:
+            source = diagnostics["watch"].get("cancel_source")
+            if source is not None:
+                facts.update(cancelled=True, cancel_source=source)
             try:
                 await gate.aclose()
             except BaseException as exc:
                 facts["transport_close_error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
-                raise
+                if not active_failure:
+                    raise
 
 
 def _child_env(child_root: Path) -> dict:

@@ -484,6 +484,8 @@ class _EventLog:
 
 
 async def close_process(session, log: _EventLog, facts: dict, *, diagnostics: dict | None = None) -> None:
+    if diagnostics is not None and facts.get("requests"):
+        diagnostics["completed_requests"] = list(facts["requests"])
     await session.aclose()
     facts["closed_ok"] = log.closed_events == 1 and log.close_problem is None
     facts["close_problem"] = log.close_problem
@@ -559,12 +561,7 @@ async def run_process_1(spec: LifecycleSpec, transport, *, system_prompt: str,
         facts["completed_events"] = log.completed
         facts["state"] = session.persistence.mode
     finally:
-        try:
-            await close_process(session, log, facts, diagnostics=diagnostics)
-        except BaseException:
-            if diagnostics is not None and facts.get("requests"):
-                diagnostics["completed_requests"] = list(facts["requests"])
-            raise
+        await close_process(session, log, facts, diagnostics=diagnostics)
     return facts
 
 
@@ -614,12 +611,7 @@ async def run_process_2(spec: LifecycleSpec, transport, budget: AttemptBudget, *
             facts["requests"] = [_request_facts("R3", outcome)]
         facts["completed_events"] = log.completed
     finally:
-        try:
-            await close_process(session, log, facts, diagnostics=diagnostics)
-        except BaseException:
-            if diagnostics is not None and facts.get("requests"):
-                diagnostics["completed_requests"] = list(facts["requests"])
-            raise
+        await close_process(session, log, facts, diagnostics=diagnostics)
     return facts
 
 # --- 离线 fixture (MockTransport) ---
@@ -1110,12 +1102,7 @@ async def run_process_coding(spec: LifecycleSpec, transport, *, system_prompt: s
             facts["requests"].append(_request_facts("coding", outcome))
         facts["completed_events"] = log.completed
     finally:
-        try:
-            await close_process(session, log, facts, diagnostics=diagnostics)
-        except BaseException:
-            if diagnostics is not None and facts.get("requests"):
-                diagnostics["completed_requests"] = list(facts["requests"])
-            raise
+        await close_process(session, log, facts, diagnostics=diagnostics)
     return facts
 
 

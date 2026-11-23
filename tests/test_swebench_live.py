@@ -567,6 +567,42 @@ def test_deepseek_child_keeps_delivery_when_transport_close_fails(tmp_path, monk
     assert "transport close failed" in facts["transport_close_error"]
     assert facts["error_type"] == "RuntimeError"
 
+    # 若 task 先因取消退出且已有已完成请求、close_process 干净收尾，即使传输关闭再抛错也不得掩盖原取消和请求事实。
+    from cicada.application import ApplicationClosed
+
+    class CleanSession:
+        def __init__(self, log):
+            self.log = log
+
+        async def aclose(self):
+            self.log(ApplicationClosed())
+
+    async def cancelled_after_request(*args, diagnostics=None, **kwargs):
+        log = lifecycle._EventLog()
+        session = CleanSession(log)
+        local_facts = {
+            "requests": [{"name": "coding", "exit_code": 0, "stop_reason": "stop",
+                          "delivery": {"model_stopped": True, "can_deliver": True,
+                                       "blocking_reasons": []}}],
+        }
+        try:
+            diagnostics["watch"]["cancel_source"] = "parent-stop"
+            raise asyncio.CancelledError()
+        finally:
+            await lifecycle.close_process(session, log, local_facts, diagnostics=diagnostics)
+
+    monkeypatch.setattr(lifecycle, "run_process_coding", cancelled_after_request)
+    code = live.main()
+    assert code == 2
+    facts = json.loads((tmp_path / f"{PROCESS_1}-facts.json").read_text(encoding="utf-8"))
+    assert facts["finalization_state"] == "cancelled"
+    assert facts["cancelled"] is True
+    assert facts["cancel_source"] == "parent-stop"
+    assert facts["error_type"] == "CancelledError"
+    assert facts["closed_ok"] is True
+    assert facts["requests"][0]["delivery"]["can_deliver"] is True
+    assert "transport close failed" in facts["transport_close_error"]
+
 
 def test_broker_stops_on_child_budget_exhausted_after_unsettled_send(tmp_path):
     async def run():
