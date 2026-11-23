@@ -45,6 +45,7 @@ from cicada.plugins.coding.tool_check import check_plugin
 from cicada.plugins.coding.tool_edit import edit_plugin
 from cicada.plugins.coding.tool_glob import glob_plugin
 from cicada.plugins.coding.tool_grep import grep_plugin
+from cicada.plugins.coding.tool_outline import outline_plugin
 from cicada.plugins.coding.tool_powershell import powershell_plugin
 from cicada.plugins.coding.tool_read import read_plugin
 from cicada.plugins.coding.tool_write import write_plugin
@@ -74,6 +75,7 @@ from .session import (
 
 TOOL_CAPABILITIES = (
     "tool.read", "tool.edit", "tool.write", "tool.powershell", "tool.glob", "tool.grep",
+    "tool.outline",
 )
 
 
@@ -113,6 +115,7 @@ def default_definitions(
         powershell_plugin(),
         glob_plugin(),
         grep_plugin(),
+        outline_plugin(),
     ]
     if plan is not None:
         definitions.append(verification_plugin(plan))

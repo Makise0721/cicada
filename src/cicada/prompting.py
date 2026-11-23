@@ -30,7 +30,7 @@ from cicada.skills import (
 PROMPT_VERSION = "builtin:p4-v2"
 MAX_INSTRUCTIONS_BYTES = 16 * 1024
 
-DEFAULT_TOOLS = ("read", "edit", "write", "powershell", "glob", "grep")
+DEFAULT_TOOLS = ("read", "edit", "write", "powershell", "glob", "grep", "outline")
 CHECK_TOOL = "check"
 
 # project-context-v1 C1: 启动层指令来源选择的固定 mode 词表; 仅供显示,

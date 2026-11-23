@@ -255,7 +255,7 @@ def test_default_prompt_lists_glob_and_grep(tmp_path):
 
 
 def test_default_tools_tuple_matches_prompt():
-    assert DEFAULT_TOOLS == ("read", "edit", "write", "powershell", "glob", "grep")
+    assert DEFAULT_TOOLS == ("read", "edit", "write", "powershell", "glob", "grep", "outline")
 
 
 def test_check_mode_prompt_declares_launcher_checks(tmp_path):
