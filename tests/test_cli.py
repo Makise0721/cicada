@@ -170,23 +170,8 @@ def test_cli_keeps_runtime_state_outside_workspace(tmp_path):
 
 
 def test_resume_copies_legacy_session_before_continuing(tmp_path):
-    import asyncio
     import shutil
     import sqlite3
-
-    from cicada.application import TOOL_CAPABILITIES, _tool_fingerprint, default_definitions
-    from cicada.boot import bootstrap
-    from cicada.plugins.fake_model import FakeModel, fake_model_plugin
-
-    async def legacy_fingerprint() -> str:
-        app = await bootstrap(
-            default_definitions(workspace, fake_model_plugin(FakeModel([]))),
-            tool_capabilities=TOOL_CAPABILITIES, system_prompt="",
-        )
-        try:
-            return _tool_fingerprint(app, legacy_output_paths=True)
-        finally:
-            await app.aclose()
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -207,7 +192,7 @@ def test_resume_copies_legacy_session_before_continuing(tmp_path):
     with sqlite3.connect(source_state / "sessions" / f"{session_id}.sqlite3") as connection:
         row = connection.execute("SELECT identity_json FROM epoch ORDER BY opened_at DESC LIMIT 1").fetchone()
         payload = json.loads(row[0])
-        payload["tool_fingerprint"] = asyncio.run(legacy_fingerprint())
+        payload["tool_fingerprint"] = "legacy-pre-wave1-fingerprint"
         connection.execute("UPDATE epoch SET identity_json = ? WHERE identity_json = ?",
                            (json.dumps(payload), row[0]))
     current = _runtime(workspace, home=home) / "sessions"
@@ -220,14 +205,20 @@ def test_resume_copies_legacy_session_before_continuing(tmp_path):
     old_bytes = (legacy / f"{session_id}.sqlite3").read_bytes()
     listing = run_cli("--workspace", str(workspace), "--list-sessions", home=home)
     assert listing.returncode == 0 and session_id in listing.stdout
-    resumed = run_cli("--workspace", str(workspace), "--script", str(script),
+    # 工具声明指纹不同的旧档: 普通 --resume 拒绝, 不把旧声明伪装成兼容
+    refused = run_cli("--workspace", str(workspace), "--script", str(script),
                       "--resume", session_id, "second", home=home)
+    assert refused.returncode == 2
+    assert "tool_fingerprint" in refused.stderr
+    # 显式 --resume-with-current-config 才采用当前配置继续, 且旧档原字节保持不变
+    resumed = run_cli("--workspace", str(workspace), "--script", str(script),
+                      "--resume", session_id, "--resume-with-current-config", "second", home=home)
     assert resumed.returncode == 0, resumed.stderr
     assert (current / f"{session_id}.sqlite3").is_file()
     assert list((_runtime(workspace, home=home) / "restore" / "points").glob("*.jsonl"))
     assert (legacy / f"{session_id}.sqlite3").read_bytes() == old_bytes
     adopted = _latest_epoch_launch(workspace, session_id, directory=current)
-    assert adopted.launch.sources["tool_output_location"] == "user-workspace-state"
+    assert adopted.launch.sources["resume_config"] == "current"
     listing = run_cli("--workspace", str(workspace), "--list-sessions", home=home)
     assert listing.stdout.count(session_id) == 1
 

@@ -193,7 +193,7 @@ SCENARIO_C_EXPECTED = {
 
 # 无 Skills 基线 (A01 准备): 启用 Skills 前模型可见的系统提示与完整工具声明集合
 EXPECTED_NO_SKILLS_TOOLS = sorted(
-    ["read", "edit", "write", "powershell", "glob", "grep", "check"]
+    ["read", "edit", "write", "powershell", "glob", "grep", "outline", "check"]
 )
 
 

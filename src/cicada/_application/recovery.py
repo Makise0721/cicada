@@ -24,24 +24,13 @@ from .contracts import (
 )
 
 
-def _tool_fingerprint(app: App, *, legacy_output_paths: bool = False) -> str:
+def _tool_fingerprint(app: App) -> str:
     """bootstrap 解析后的实际工具声明指纹: 稳定顺序 + 完整 schema 内容."""
     tools = getattr(app.agent, "_tools", {})
     specs = []
     for name in sorted(tools):
         spec = tools[name].spec
-        description = spec.description
-        if legacy_output_paths and name == "edit":
-            description = description.replace(
-                "written to a unique file in the user-level runtime state directory",
-                "written to a unique file in workspace .cicada/outputs/",
-            )
-        elif legacy_output_paths and name == "powershell":
-            description = description.replace(
-                "written to an artifact in the user-level runtime state directory.",
-                "written to an artifact in workspace .cicada/outputs.",
-            )
-        specs.append({"name": spec.name, "description": description,
+        specs.append({"name": spec.name, "description": spec.description,
                       "parameters": spec.parameters})
     encoded = json.dumps(specs, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()

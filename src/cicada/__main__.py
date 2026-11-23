@@ -1138,7 +1138,7 @@ v1仅适用于DeepSeek官方，输入上界1,100,000；其他实例必须使用�
     parser.add_argument(
         "--read-only", action="store_true",
         help=(
-            "以只读档启动: 拒绝写入与任意命令 (read/glob/grep 可用); "
+            "以只读档启动: 拒绝写入与任意命令 (read/glob/grep/outline 可用); "
             "会话内可用 /mode 切换; 不能与 --check-command 组合"
         ),
     )

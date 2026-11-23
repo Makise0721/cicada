@@ -12,7 +12,6 @@ from cicada.plugins.deepseek import DeepSeekConfig
 from cicada.plugins.deepseek.protocol import BASE_URL as DEEPSEEK_BASE_URL, REQUEST_LIMIT
 from cicada.plugins.coding.verification_contracts import CheckDefinition
 from cicada.plugins.session_store.store import validate_session_id
-from cicada.skills import SKILLS_PROMPT_VERSION
 from cicada.state_paths import workspace_state_dir
 from cicada.user_config import (
     ResolvedLaunchConfig, UserConfigSnapshot, UserDefaults, resolve_launch_config,
@@ -142,7 +141,7 @@ def prepare_restored_launch(
             "请显式给出与保存时相同的 --check-command, "
             "或用 --resume-with-current-config 以当前配置恢复"
         )
-    if launch.prompt_version == SKILLS_PROMPT_VERSION and args.skills_dir is None:
+    if launch.prompt_version.endswith("+skills:1") and args.skills_dir is None:
         raise ValueError(
             "存档为 Skills 会话, --skills-dir 不从存档继承; "
             "请重传与保存时相同的 --skills-dir, "

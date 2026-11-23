@@ -110,6 +110,24 @@ async def test_markdown_and_typescript_heuristic_outline(workspace):
     assert "export const run" in ts.content
 
 
+async def test_markdown_adversarial_line_is_linear_and_spaces_in_filename_preserved(workspace):
+    import time
+
+    # 审查 P1: 5000 空格对抗行不得触发正则回溯卡死事件循环
+    adversarial = "# a" + (" " * 5000) + "!\n## Section ##\n### ###\n#### C# Guide\n"
+    (workspace.root / "my  spaced.md").write_text(adversarial, encoding="utf-8")
+    started = time.monotonic()
+    result = await run(OutlineTool(workspace), path="my  spaced.md")
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.5
+    assert result.is_error is False
+    # 审查 P3: 含连续空格的合法文件名在 header 不被折叠
+    assert 'file="my  spaced.md"' in result.content
+    assert "## Section  [L2]" in result.content
+    assert "### ###" not in result.content
+    assert "#### C# Guide  [L4]" in result.content
+
+
 async def test_outline_does_not_register_edit_version_basis(workspace):
     """关键契约: outline 仅用于定位, 不能绕过 edit 的 read-before-edit 要求."""
     outlined = await run(OutlineTool(workspace), path="src/sample.py")

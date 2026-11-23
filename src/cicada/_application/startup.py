@@ -455,22 +455,13 @@ async def open_application(
             fingerprint = recovery._tool_fingerprint(app)
             saved_identity = snapshot.identity
             adopt = config.persistence.adopt_current_config
-            legacy_tool_upgrade = False
             if saved_identity is not None and not adopt:
                 if saved_identity.tool_fingerprint != fingerprint:
-                    legacy_tool_upgrade = (
-                        saved_identity.tool_fingerprint ==
-                        recovery._tool_fingerprint(app, legacy_output_paths=True))
-                    if not legacy_tool_upgrade:
-                        raise ApplicationOpenError(
-                            "restored session tool declarations differ from the current launch "
-                            "(tool_fingerprint)"
-                        )
+                    raise ApplicationOpenError(
+                        "restored session tool declarations differ from the current launch "
+                        "(tool_fingerprint)"
+                    )
             epoch_launch = config.persistence.identity
-            if legacy_tool_upgrade:
-                epoch_launch = replace(epoch_launch, sources={
-                    **epoch_launch.sources, "tool_output_location": "user-workspace-state",
-                })
             if (
                 saved_identity is not None
                 and adopt

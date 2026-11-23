@@ -70,30 +70,52 @@ def _is_reparse(entry: os.DirEntry[str]) -> bool:
     return stat.S_ISLNK(info.st_mode)
 
 
+def _sanitize_single_line(text: str) -> str:
+    """去除控制字符与尖括号, 防止目录名或 HEAD 内容破坏外层标签边界."""
+    cleaned = "".join(ch for ch in text if ord(ch) >= 0x20 and ch not in "<>")
+    return cleaned.strip()
+
+
 def _read_git_branch(workspace: Path) -> str | None:
-    """零子进程读取 .git/HEAD; 非 Git 或不可读时返回 None."""
+    """零子进程读取 .git/HEAD; 非 Git、reparse、非普通文件或非法多行内容返回 None."""
     git_entry = workspace / ".git"
     try:
         st = os.lstat(git_entry)
     except OSError:
         return None
-    if getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    if (getattr(st, "st_file_attributes", 0) & reparse_flag) or stat.S_ISLNK(st.st_mode):
         return None
     if not stat.S_ISDIR(st.st_mode):
         return None
     head_path = git_entry / "HEAD"
     try:
+        head_st = os.lstat(head_path)
+    except OSError:
+        return None
+    if (getattr(head_st, "st_file_attributes", 0) & reparse_flag) or stat.S_ISLNK(head_st.st_mode):
+        return None
+    if not stat.S_ISREG(head_st.st_mode):
+        return None
+    try:
         with open(head_path, "rb") as handle:
             raw = handle.read(256)
     except OSError:
         return None
-    text = raw.decode("utf-8", errors="replace").strip()
-    if not text:
+    decoded = raw.decode("utf-8", errors="replace")
+    # 拒绝含多行或内嵌控制字符/尖括号的异常 HEAD, 避免标签逃逸注入
+    if "\n" in decoded.rstrip("\r\n") or "\r" in decoded.rstrip("\r\n"):
+        return None
+    text = decoded.strip()
+    if not text or any(ord(ch) < 0x20 or ch in "<>" for ch in text):
         return None
     if text.startswith("ref:"):
         ref = text[4:].strip()
+        if not ref:
+            return None
         if ref.startswith("refs/heads/"):
-            return ref[len("refs/heads/"):]
+            branch = ref[len("refs/heads/"):]
+            return branch or None
         return ref
     if len(text) >= 12 and all(ch in "0123456789abcdefABCDEF" for ch in text[:12]):
         return f"detached@{text[:12].lower()}"
@@ -129,6 +151,7 @@ def collect_workspace_overview(
     workspace: Path, *, timeout_s: float = SAMPLING_TIMEOUT_S
 ) -> str:
     """一次性有界采集环境与顶层两层目录概览; 永不抛 I/O 异常阻断启动."""
+    workspace = Path(workspace).expanduser()
     deadline = time.monotonic() + max(0.05, timeout_s)
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     env_line = (
@@ -150,19 +173,21 @@ def collect_workspace_overview(
             if shown >= MAX_TREE_ENTRIES:
                 omitted_top = len(top_items) - index
                 break
-            label = f"{name}/" if is_dir else (f"{name}@" if reparse else name)
+            safe_name = _sanitize_single_line(name) or "?"
+            label = f"{safe_name}/" if is_dir else (f"{safe_name}@" if reparse else safe_name)
             lines.append(f"  {label}")
             shown += 1
-            if is_dir and shown < MAX_TREE_ENTRIES and time.monotonic() < deadline:
+            if is_dir and shown < MAX_TREE_ENTRIES:
                 children, child_timeout = _list_level(workspace / name, deadline)
                 if child_timeout:
                     timed_out = True
                 room = min(MAX_PER_DIR_ENTRIES, MAX_TREE_ENTRIES - shown)
                 for child_name, child_dir, child_reparse in children[:room]:
+                    safe_child = _sanitize_single_line(child_name) or "?"
                     child_label = (
-                        f"{child_name}/"
+                        f"{safe_child}/"
                         if child_dir
-                        else (f"{child_name}@" if child_reparse else child_name)
+                        else (f"{safe_child}@" if child_reparse else safe_child)
                     )
                     lines.append(f"    {child_label}")
                     shown += 1

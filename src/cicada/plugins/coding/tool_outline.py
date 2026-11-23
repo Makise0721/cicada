@@ -46,7 +46,7 @@ _BINARY_MAGIC = (
 _PYTHON_SUFFIXES = frozenset({".py", ".pyi"})
 _MARKDOWN_SUFFIXES = frozenset({".md", ".markdown"})
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
-_MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+_MD_HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.+)$")
 _CODE_SYMBOL_RE = re.compile(
     r"^(?P<indent>[ \t]*)"
     r"(?:export\s+(?:default\s+)?)?"
@@ -85,6 +85,16 @@ def _clip_inline(text: str, limit: int) -> str:
     if len(single) <= limit:
         return single
     return single[: max(1, limit - 1)].rstrip() + "…"
+
+
+def _clip_utf8_bytes(text: str, limit: int) -> str:
+    """按 UTF-8 字节上限安全裁剪且保留内部空格 (不扭曲含连续空格的文件路径)."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= limit:
+        return text
+    suffix = "…".encode("utf-8")
+    head = encoded[: max(0, limit - len(suffix))].decode("utf-8", errors="ignore")
+    return head + "…"
 
 
 def _format_function_signature(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
@@ -156,7 +166,16 @@ def _extract_markdown(lines: list[str]) -> list[OutlineItem]:
         matched = _MD_HEADING_RE.match(line)
         if matched:
             level = len(matched.group(1))
-            title = _clip_inline(matched.group(2), _MAX_HEURISTIC_LINE_CHARS)
+            raw_title = matched.group(2).rstrip(" \t")
+            stripped_hashes = raw_title.rstrip("#")
+            # ATX 关闭 `#` 仅在整段为 `#` 或其前有空白时剥离 (线性时间, 无正则回溯)
+            if not stripped_hashes:
+                continue
+            if len(stripped_hashes) < len(raw_title) and stripped_hashes[-1] in (" ", "\t"):
+                raw_title = stripped_hashes.rstrip(" \t")
+            if not raw_title:
+                continue
+            title = _clip_inline(raw_title, _MAX_HEURISTIC_LINE_CHARS)
             items.append(OutlineItem(level - 1, f"{matched.group(1)} {title}", number))
     return items
 
@@ -339,7 +358,7 @@ class OutlineTool:
         formatted = [item.format() for item in items[:max_items]]
         rel_parts = target.parts[len(self._workspace.root.parts):]
         display = PurePosixPath(*rel_parts).as_posix() if rel_parts else target.name
-        display_header = _clip_inline(display, 512)
+        display_header = _clip_utf8_bytes(display, 512)
         header = (
             f"[outline file={json.dumps(display_header, ensure_ascii=False)} "
             f"total_lines={total_lines} parser={parser}"

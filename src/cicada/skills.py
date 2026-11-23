@@ -14,8 +14,8 @@ import re
 from dataclasses import dataclass
 
 MANIFEST_VERSION = "local-skills:1"
-SKILLS_PROMPT_VERSION = "builtin:p4-v1+skills:1"
-AUTO_SKILLS_PROMPT_VERSION = "builtin:p4-v1+skills:auto1"
+SKILLS_PROMPT_VERSION = "builtin:p4-v3+skills:1"
+AUTO_SKILLS_PROMPT_VERSION = "builtin:p4-v3+skills:auto1"
 LOAD_SKILL_TOOL_NAME = "load_skill"
 
 SKILL_NAME_PATTERN = re.compile(r"^(?:[a-z0-9]+(?:-[a-z0-9]+)*)$")
