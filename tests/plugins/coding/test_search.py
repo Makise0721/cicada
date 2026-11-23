@@ -175,7 +175,7 @@ def test_scope_errors_are_explicit(repo, raw_path, kind):
 # --- glob 查询 ---
 
 
-async def test_glob_returns_readable_absolute_paths(repo):
+async def test_glob_returns_readable_relative_paths(repo):
     workspace, inventory = repo
     rendered, _ = await run_glob(
         workspace, inventory, pattern="**/*.py", raw_path=".", limit=200,
@@ -183,14 +183,12 @@ async def test_glob_returns_readable_absolute_paths(repo):
     )
     assert rendered.truncated is False
     assert rendered.shown == 4
+    assert f"root={json.dumps(str(workspace.root), ensure_ascii=False)}" in rendered.content
     body = [line for line in rendered.content.splitlines() if line.startswith('"')]
     paths = [json.loads(line) for line in body]
-    assert set(paths) == {
-        str(workspace.root / name)
-        for name in ("top.py", "untracked.py", "src/alpha.py", "src/deep/gamma.py")
-    }
+    assert set(paths) == {"top.py", "untracked.py", "src/alpha.py", "src/deep/gamma.py"}
     for path in paths:
-        assert Path(path).is_file()
+        assert (workspace.root / path).is_file()
     assert len(rendered.content.encode("utf-8")) <= MAX_CONTENT_BYTES
 
 
@@ -228,25 +226,38 @@ async def test_glob_excludes_ignored_and_reports_scope(repo):
 # --- grep 查询 ---
 
 
-async def test_grep_literal_lines_and_absolute_paths(repo):
+async def test_grep_default_regex_and_relative_paths(repo):
     workspace, inventory = repo
     rendered, skipped = await run_grep(
-        workspace, inventory, pattern="needle", raw_path=".", include="**/*",
+        workspace, inventory, pattern="needle (here|again)", raw_path=".", include="**/*",
         ignore_case=False, context=0, limit=100, cancel=CancelToken(),
     )
     assert rendered.truncated is False
+    assert "regex=true" in rendered.content
     rows = [
         json.loads(line)
         for line in rendered.content.splitlines()
         if line.startswith("{")
     ]
-    alpha = [row for row in rows if row["path"].endswith("alpha.py")]
+    alpha = [row for row in rows if row["path"] == "src/alpha.py"]
     assert [(row["line"], row["text"]) for row in alpha] == [
         (2, "needle here"),
         (4, "needle again"),
     ]
-    assert all(Path(row["path"]).is_file() for row in rows)
+    assert all((workspace.root / row["path"]).is_file() for row in rows)
     assert skipped["non_text"] == 1  # binary.bin
+
+    # 显式 regex=False 按字面量搜索, 元字符 `|` 不当分支解析
+    (workspace.root / "lit.txt").write_text("a|b literal\na only\n", encoding="utf-8")
+    git(workspace.root, "add", "lit.txt")
+    literal, _ = await run_grep(
+        workspace, inventory, pattern="a|b", raw_path="lit.txt", include="**/*",
+        ignore_case=False, context=0, limit=100, cancel=CancelToken(), regex=False,
+    )
+    assert "regex=false" in literal.content
+    assert literal.shown == 1
+    lit_rows = [json.loads(line) for line in literal.content.splitlines() if line.startswith("{")]
+    assert lit_rows == [{"path": "lit.txt", "line": 1, "text": "a|b literal"}]
 
 
 async def test_grep_ignore_case_and_include(repo):
@@ -277,7 +288,7 @@ async def test_grep_include_without_slash_matches_basename_at_any_depth(repo):
     )
     assert by_name.shown == 1, by_name.content
     rows = [json.loads(line) for line in by_name.content.splitlines() if line.startswith("{")]
-    assert rows[0]["path"] == str(deep_only)
+    assert rows[0]["path"] == "src/deep/gamma.py"
 
     # 含 `/` 时按相对 path 的层数匹配: cicada/*.py 不覆盖 src/cicada/plugins/*.py
     layered, _ = await run_grep(
@@ -418,15 +429,15 @@ async def test_glob_zero_segment_combination_matches_via_public_tool(repo):
         for line in rendered.content.splitlines()
         if line.startswith('"')
     }
-    assert str(workspace.root / "src" / "alpha.py") in paths
-    assert str(workspace.root / "src" / "deep" / "gamma.py") in paths
+    assert "src/alpha.py" in paths
+    assert "src/deep/gamma.py" in paths
     assert rendered.truncated is False
 
 
 async def test_glob_many_paths_stay_within_budget(repo):
     workspace, inventory = repo
-    for index in range(60):
-        (workspace.root / f"generated-{index:03}-{'n' * 40}.py").write_text(
+    for index in range(360):
+        (workspace.root / f"generated-{index:03}-{'n' * 60}.py").write_text(
             "x\n", encoding="utf-8"
         )
     git(workspace.root, "add", ".")
@@ -474,7 +485,7 @@ def test_render_reserves_the_truncated_footer_before_rows():
 
 
 def test_render_never_claims_zero_matches_when_rows_do_not_fit():
-    header = "[grep " + "h" * 7950 + "]"
+    header = "[grep " + "h" * (MAX_CONTENT_BYTES - 242) + "]"
     row = json.dumps({"path": "C:/x/" + "n" * 200 + ".py", "line": 1, "text": "needle"})
     rendered = render(header, [row])
     assert len(rendered.content.encode("utf-8")) <= MAX_CONTENT_BYTES

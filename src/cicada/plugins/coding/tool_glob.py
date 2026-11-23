@@ -32,10 +32,11 @@ class GlobTool:
         return ToolSpec(
             name=TOOL_NAME,
             description=(
-                "在 Git 可见清单 (tracked + 未被忽略的 untracked) 内按限定 glob 查找文件, "
-                "只返回文件、不返回目录. pattern 逐段支持 * 与 ?, 独立段 ** 匹配零个或多个路径段; "
-                "path 默认 '.', 指定单文件时只匹配该文件; 结果含绝对路径, 可直接交给 read. "
-                "content 严格不超过 8192 UTF-8 bytes, 超出 limit 时明确标记截断并要求收窄."
+                "Find files (not directories) in the Git-visible inventory (tracked plus "
+                "non-ignored untracked) matching a glob pattern. Supports * and ? per segment "
+                "and ** for zero or more path segments; path defaults to '.'. "
+                "Returns workspace-relative POSIX paths that can be passed directly to read. "
+                "Output is capped at 24 KiB UTF-8; narrow path or pattern if truncated."
             ),
             parameters={
                 "type": "object",

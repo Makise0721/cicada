@@ -1,4 +1,4 @@
-"""grep 工具: 在 Git 可见清单内做字面量或显式逐行正则搜索."""
+"""grep 工具: 在 Git 可见清单内做逐行正则 (默认) 或字面量搜索."""
 
 from __future__ import annotations
 
@@ -33,14 +33,14 @@ class GrepTool:
         return ToolSpec(
             name=TOOL_NAME,
             description=(
-                "在 Git 可见清单内的文本文件中默认做字面量子串搜索; regex=true 启用逐行 "
-                "regex VERSION1 正则 (不跨行), 无效模式或超时返回错误. 输出含绝对路径与 "
-                "1 起始行号, 可直接交给 read. include 为限定 glob: 不含 '/' 时按文件名匹配 "
-                "任意深度 (include=\"*.py\" 等于 \"**/*.py\"), 含 '/' 时相对 path 整体匹配; "
-                "context 给出上下文行; "
-                "ignore_case 用 Unicode casefold (正则启用 IGNORECASE/full casefold). "
-                "每条匹配行算一个命中, shown 数匹配行; "
-                "content 严格不超过 8192 UTF-8 bytes, 放不下时标记 truncated 并要求收窄查询."
+                "Search text files in the Git-visible inventory. Matches line-based regular "
+                "expressions (regex VERSION1, single-line) by default; pass regex=false for "
+                "literal substring matching. Results return workspace-relative POSIX paths "
+                "with 1-based line numbers that can be passed directly to read. "
+                "include filters by glob: without '/' it matches filenames at any depth "
+                "(e.g. '*.py'), with '/' it matches relative to path. "
+                "context adds up to 8 surrounding lines; ignore_case uses Unicode casefold. "
+                "Output is capped at 24 KiB UTF-8; narrow path, include, or pattern if truncated."
             ),
             parameters={
                 "type": "object",
@@ -75,7 +75,7 @@ class GrepTool:
                 raw_path=arguments.get("path", "."),
                 include=arguments.get("include", "**/*"),
                 ignore_case=arguments.get("ignore_case", False),
-                regex=arguments.get("regex", False),
+                regex=arguments.get("regex", True),
                 context=arguments.get("context", 0),
                 limit=arguments.get("limit", GREP_DEFAULT_LIMIT),
                 cancel=ctx.cancel,

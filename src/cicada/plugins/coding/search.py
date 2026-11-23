@@ -22,7 +22,7 @@ from cicada.core.cancel import CancelToken
 from cicada.plugins.coding.inventory import FileInventory, GitInventory, InventoryError
 from cicada.plugins.coding.workspace import PathNotAllowedError, Workspace
 
-MAX_CONTENT_BYTES = 8192  # 头/JSON 转义/正文/footer 与下一步提示全部计入
+MAX_CONTENT_BYTES = 24 * 1024  # 头/JSON 转义/正文/footer 与下一步提示全部计入
 QUERY_TIMEOUT_S = 10.0  # 整个查询 (清单 + 匹配 + 内容扫描)
 MAX_FILE_BYTES = 1024 * 1024
 READ_CHUNK_BYTES = 65536
@@ -35,7 +35,7 @@ GLOB_DEFAULT_LIMIT = 200
 GLOB_MAX_LIMIT = 1000
 GREP_DEFAULT_LIMIT = 100
 GREP_MAX_LIMIT = 500
-GREP_MAX_CONTEXT = 2
+GREP_MAX_CONTEXT = 8
 NO_MATCHES_TEXT = "No matches found in the searched files."
 _TRUNCATED_NOTE = "[results truncated; narrow path, include or pattern and query again]"
 
@@ -361,13 +361,13 @@ async def run_glob(
         total += 1
         if total > limit:
             break
-        rows.append(json.dumps(str(workspace.root / relative), ensure_ascii=False))
+        rows.append(json.dumps(_display_path(workspace, relative), ensure_ascii=False))
     truncated = total > limit
     _checkpoint(cancel, started)  # 渲染前仍验证截止, 不把超时扫描当完整结果
     header = (
         f"[glob pattern={_json(pattern)} path={_json(raw_path)} limit={limit} "
-        f"files={len(scope.files)} policy={record.policy_id} "
-        f"excluded={record.excluded_count}]"
+        f"root={_json(str(workspace.root))} files={len(scope.files)} "
+        f"policy={record.policy_id} excluded={record.excluded_count}]"
     )
     rendered = _render(
         header=header,
@@ -392,7 +392,7 @@ async def run_grep(
     context: int,
     limit: int,
     cancel: CancelToken,
-    regex: bool = False,
+    regex: bool = True,
 ) -> tuple[Rendered, dict[str, int]]:
     started = time.monotonic()
     needle = _prepare_needle(pattern, ignore_case and not regex)
@@ -479,10 +479,10 @@ async def run_grep(
     _checkpoint(cancel, started)  # 渲染前仍验证截止, 不把超时扫描当完整结果
     header = (
         f"[grep pattern={_json(pattern)} path={_json(raw_path)} include={_json(include)} "
-        f"{'regex=true ' if regex else ''}"
+        f"regex={str(regex).lower()} "
         f"ignore_case={str(ignore_case).lower()} context={context} limit={limit} "
-        f"files={len(scope.files)} policy={record.policy_id} "
-        f"excluded={record.excluded_count}]"
+        f"root={_json(str(workspace.root))} files={len(scope.files)} "
+        f"policy={record.policy_id} excluded={record.excluded_count}]"
     )
     rendered = _render(
         header=header,
@@ -612,8 +612,8 @@ def _cap_block(block: Block, room: int, context: int) -> tuple[Block, int]:
 
 
 def _display_path(workspace: Workspace, relative: str) -> str:
-    """canonical absolute 路径; 契约要求模型拿到的路径可直接继续 read."""
-    return str(workspace.root / relative)
+    """workspace 相对 POSIX 路径; header 给一次 root, 相对路径可直接继续 read."""
+    return relative
 
 
 def _render_block(workspace: Workspace, block: Block) -> str:

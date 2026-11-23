@@ -62,11 +62,12 @@ async def test_glob_returns_paths_that_read_accepts(workspace):
     assert result.details["truncated"] is False
     assert result.details["complete"] is True
     assert "alpha.py" in result.content
-    # 结果路径是绝对路径, 可直接作为 read 的输入
+    # 结果路径是 workspace 相对路径, 可直接作为 read 的输入
     path = next(
         line.strip('"') for line in result.content.splitlines() if line.startswith('"')
     )
-    assert Path(path).is_file()
+    assert path == "src/alpha.py"
+    assert (workspace.root / path).is_file()
 
 
 async def test_glob_zero_matches_is_not_an_error(workspace):
@@ -100,8 +101,8 @@ async def test_glob_errors_are_explicit(workspace, arguments):
 
 
 async def test_glob_content_is_bounded(workspace):
-    for index in range(80):
-        (workspace.root / f"many-{index:03}-{'n' * 40}.py").write_text("x\n", encoding="utf-8")
+    for index in range(360):
+        (workspace.root / f"many-{index:03}-{'n' * 60}.py").write_text("x\n", encoding="utf-8")
     git(workspace.root, "add", ".")
     result = await run(tool_for(workspace), pattern="many-*.py", limit=1000)
     assert len(result.content.encode("utf-8")) <= MAX_CONTENT_BYTES

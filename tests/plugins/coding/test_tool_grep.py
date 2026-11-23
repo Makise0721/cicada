@@ -60,29 +60,35 @@ def test_spec_schema_matches_declared_parameters(workspace):
     assert spec.name == "grep"
     assert spec.parameters["required"] == ["pattern"]
     assert spec.parameters["additionalProperties"] is False
-    assert spec.parameters["properties"]["context"]["maximum"] == 2
+    assert spec.parameters["properties"]["context"]["maximum"] == 8
     assert spec.parameters["properties"]["limit"]["maximum"] == 500
     with pytest.raises(jsonschema.ValidationError):
         jsonschema.validate({"pattern": "x", "offset": 1}, spec.parameters)
     with pytest.raises(jsonschema.ValidationError):
-        jsonschema.validate({"pattern": "x", "context": 3}, spec.parameters)
+        jsonschema.validate({"pattern": "x", "context": 9}, spec.parameters)
     jsonschema.validate({"pattern": "x"}, spec.parameters)
     jsonschema.validate(
-        {"pattern": "x", "path": "src", "include": "**/*.py", "ignore_case": True, "regex": True,
-         "context": 2, "limit": 10},
+        {"pattern": "x", "path": "src", "include": "**/*.py", "ignore_case": True, "regex": False,
+         "context": 6, "limit": 10},
         spec.parameters,
     )
 
 
-async def test_grep_literal_path_and_line(workspace):
-    result = await run(tool_for(workspace), pattern="needle")
+async def test_grep_default_regex_path_and_line(workspace):
+    result = await run(tool_for(workspace), pattern="target_function|needle")
     assert result.is_error is False
-    assert result.details["shown"] == 1
-    row = rows_of(result)[0]
-    assert Path(row["path"]).is_file()
-    assert row["path"].endswith("alpha.py")
-    assert row["line"] == 2
-    assert row["text"] == "    return 'needle value'"
+    assert result.details["shown"] == 2
+    rows = rows_of(result)
+    assert [row["path"] for row in rows] == ["src/alpha.py", "src/alpha.py"]
+    assert all((workspace.root / row["path"]).is_file() for row in rows)
+    assert [(row["line"], row["text"]) for row in rows] == [
+        (1, "def target_function():"),
+        (2, "    return 'needle value'"),
+    ]
+    # 显式 regex=False 做字面量搜索
+    literal = await run(tool_for(workspace), pattern="target_function|needle", regex=False)
+    assert literal.is_error is False
+    assert literal.details["shown"] == 0
 
 
 async def test_grep_casefold_and_include(workspace):
@@ -161,35 +167,14 @@ async def test_grep_many_matches_stay_within_budget(workspace):
 
 
 async def test_grep_long_filenames_keep_footer_and_narrowing_hint(workspace):
-    """F08: 报告反例 (60 个长文件名) 的公共 GrepTool 结果不再裁断 footer 字段.
-
-    文件名长度取到"旧实现填满行后剩余空间小于截断 footer": 旧实现必然把 footer 裁断。
-    """
-    count, padding = 60, 80
-    for _attempt in range(400):
-        for existing in workspace.root.glob("f*-*.txt"):
-            existing.unlink()
-        for index in range(count):
-            (workspace.root / f"f{index:03d}-{'x' * padding}.txt").write_text(
-                "needle\n", encoding="utf-8"
-            )
-        git(workspace.root, "add", "-A", ".")
-        record = await GitInventory(workspace).list_files(CancelToken())
-        header_size = len(
-            (
-                '[grep pattern="needle" path="." include="**/*" ignore_case=false '
-                f"context=0 limit=100 files={len(record.paths)} "
-                'policy=cicada-git-files-v1 excluded=0]'
-            ).encode("utf-8")
+    """F08: 大量长文件名时公共 GrepTool 结果不裁断 footer 字段与合法 JSON 行."""
+    count, padding = 200, 120
+    for index in range(count):
+        (workspace.root / f"f{index:03d}-{'x' * padding}.txt").write_text(
+            "needle\n", encoding="utf-8"
         )
-        sample = str(workspace.root / f"f000-{'x' * padding}.txt")
-        row_size = (
-            len(json.dumps({"path": sample, "line": 1, "text": "needle"}).encode("utf-8")) + 1
-        )
-        if (8192 - header_size - 1) % row_size < 100:
-            break
-        padding += 1
-    result = await run(tool_for(workspace), pattern="needle")
+    git(workspace.root, "add", "-A", ".")
+    result = await run(tool_for(workspace), pattern="needle", limit=200)
     content = result.content
     assert len(content.encode("utf-8")) <= MAX_CONTENT_BYTES
     assert result.details["shown"] > 0
@@ -285,7 +270,8 @@ async def test_grep_then_read_through_bootstrap_multiturn(tmp_path, monkeypatch)
             )
         )
         assert grep_row["line"] == 2
-        assert Path(grep_row["path"]).is_file()
+        assert grep_row["path"] == "src/alpha.py"
+        assert (root / grep_row["path"]).is_file()
         # grep 给出的路径+行号能直接续读同一行
         assert "needle here" in results[1].content
         assert "2\tneedle here" in results[1].content
