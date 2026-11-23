@@ -690,6 +690,7 @@ class RestoreStore:
         self._check_own(self._blobs_dir())
         active = set(self._active_points(warnings))
         active_blobs: set[str] = set()
+        unwritable: set[str] = set()
         complete = True
         for path in sorted(self._points_dir().glob("*.jsonl")):
             try:
@@ -711,8 +712,14 @@ class RestoreStore:
                 slots = max(0, POINT_LIMIT_PER_SESSION - len(pinned))
                 retained.extend(pinned)
                 retained.extend(others[:slots])
-                for point in others[slots:]:
-                    self._mark_availability(path.stem, point.point_id, EXPIRED)
+                for index, point in enumerate(others[slots:]):
+                    try:
+                        self._mark_availability(path.stem, point.point_id, EXPIRED)
+                    except (OSError, RestoreStoreError) as exc:
+                        warnings.append(f"{point.point_id}: {exc}")
+                        retained.extend(others[slots + index:])
+                        unwritable.add(path.stem)
+                        break  # 标记失败保留该会话剩余点引用计数，继续处理其余可写会话
             except (OSError, RestoreStoreError) as exc:
                 # 读不出的索引不等于没有引用: 此时回收 blob 会把仍被引用的内容删掉,
                 # 故放弃本次回收, 只如实告警 (逐出判定也不完整, 一并放弃)。
@@ -741,12 +748,13 @@ class RestoreStore:
         for point in retained:
             if total <= BLOB_TOTAL_LIMIT_BYTES:
                 break
-            if point.point_id in active:
+            if point.point_id in active or point.session_id in unwritable:
                 continue
             try:
                 self._mark_availability(point.session_id, point.point_id, EXPIRED)
             except (OSError, RestoreStoreError) as exc:
                 warnings.append(f"{point.point_id}: {exc}")
+                unwritable.add(point.session_id)
                 continue  # 标记失败保留该点引用计数，不得回收仍可能可用的材料
             for sha in point_blobs[point.point_id]:
                 counts[sha] -= 1

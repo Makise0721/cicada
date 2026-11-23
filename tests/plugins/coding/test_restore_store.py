@@ -528,6 +528,29 @@ def test_readonly_index_prevents_quota_overflow_and_preserves_materials(tmp_path
         assert store.read_points("old-session")[0].availability == AVAILABLE
         assert store.read_blob(existing.after_sha256) == b"12345"
         assert peer.read_blob(smaller.after_sha256) == b"wxyz"
+
+        # 只读索引超过单会话点数上限时，仍保留其全部引用计数并继续回收其余可写会话。
+        os.chmod(readonly_index, stat.S_IWRITE | stat.S_IREAD)
+        monkeypatch.setattr(restore_store, "BLOB_TOTAL_LIMIT_BYTES", 100)
+        store.begin_request("old-2", "epoch", "old-session")
+        second_old = store.capture(path="a2.txt", op="create", before=None, after=b"67")
+        store.settle(second_old, commit_state="committed")
+        store.end_request()
+        os.chmod(readonly_index, stat.S_IREAD)
+        peer.begin_request("peer-2", "epoch", "peer-session")
+        newer_peer = peer.capture(path="f.txt", op="create", before=None, after=b"12")
+        peer.settle(newer_peer, commit_state="committed")
+        peer.end_request()
+        monkeypatch.setattr(restore_store, "POINT_LIMIT_PER_SESSION", 1)
+        warnings = peer.maintenance()
+        assert warnings
+        assert all(point.availability == AVAILABLE for point in store.read_points("old-session"))
+        assert store.read_blob(existing.after_sha256) == b"12345"
+        assert store.read_blob(second_old.after_sha256) == b"67"
+        peer_states = {point.point_id: point.availability for point in peer.read_points("peer-session")}
+        assert peer_states[newer_peer.point_id] == AVAILABLE
+        assert peer_states[smaller.point_id] == EXPIRED
+        assert not (store._blobs_dir() / smaller.after_sha256).exists()
     finally:
         os.chmod(readonly_index, stat.S_IWRITE | stat.S_IREAD)
 
