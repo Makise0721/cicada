@@ -54,9 +54,19 @@ def _truncation_notes(
         reasons.append("output artifact truncated at 16 MiB (prefix only)")
     elif path_text is not None:
         reasons.append("full output written to the artifact path above")
+    if path_text is not None and bounded.artifact_error is None:
+        if bounded.artifact_truncated:
+            hint = "use grep or read on the artifact path above, or re-run a narrower command"
+        else:
+            hint = (
+                "use grep or read (with offset/limit) on the artifact path above "
+                "instead of re-running the command"
+            )
+    else:
+        hint = "re-run a narrower command if you need more"
     return (
         f"[truncated=true reasons: {'; '.join(reasons)}; "
-        f"raw total {bounded.total_bytes} bytes; re-run a narrower command if you need more]"
+        f"raw total {bounded.total_bytes} bytes; {hint}]"
     )
 
 
@@ -93,7 +103,8 @@ class PowerShellTool:
                 "Execute a command in the workspace via pwsh -NoProfile -NonInteractive. "
                 "stdout/stderr are merged in arrival order; returned content is capped at "
                 "50 KiB UTF-8 (bounded tail when truncated), while full output up to 16 MiB "
-                "is written to an artifact in the user-level runtime state directory."
+                "is written to an artifact in the user-level runtime state directory that can "
+                "be searched with grep or inspected with read."
             ),
             parameters={
                 "type": "object",

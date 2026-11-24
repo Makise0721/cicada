@@ -374,3 +374,39 @@ async def test_missing_executable_keeps_the_existing_tool_behaviour(tmp_path, mo
     assert r.is_error is True
     assert r.content == "pwsh executable not found on PATH"
     assert r.details is None
+
+
+def test_truncation_footer_guides_grep_or_read_when_artifact_saved(tmp_path):
+    ws = Workspace.create(tmp_path / "ws")
+    artifact = ws.output_dir / "powershell-output-test.txt"
+    bounded_ok = _bounded(
+        text="tail line",
+        truncated=True,
+        total_bytes=120_000,
+        full_output_path=artifact,
+    )
+    assembled_ok = PowerShellTool._assemble(
+        ["[exit_code=1 truncated=True]", f"[full output: {artifact}]"],
+        bounded_ok,
+        str(artifact),
+        True,
+        [],
+    )
+    assert "use grep or read" in assembled_ok
+    assert "instead of re-running" in assembled_ok
+
+    bounded_err = _bounded(
+        text="tail line",
+        truncated=True,
+        total_bytes=120_000,
+        full_output_path=None,
+        artifact_error="disk full",
+    )
+    assembled_err = PowerShellTool._assemble(
+        ["[exit_code=1 truncated=True]"],
+        bounded_err,
+        None,
+        True,
+        [],
+    )
+    assert "re-run a narrower command" in assembled_err

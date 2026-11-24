@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import codecs
 import json
+import os
 import re
 import stat
 import time
@@ -25,6 +26,8 @@ from cicada.plugins.coding.workspace import PathNotAllowedError, Workspace
 MAX_CONTENT_BYTES = 24 * 1024  # 头/JSON 转义/正文/footer 与下一步提示全部计入
 QUERY_TIMEOUT_S = 10.0  # 整个查询 (清单 + 匹配 + 内容扫描)
 MAX_FILE_BYTES = 1024 * 1024
+ARTIFACT_MAX_FILE_BYTES = 4 * 1024 * 1024  # 单个命令输出工件搜索上限 (4 MiB)
+ARTIFACT_POLICY_ID = "cicada-output-artifact-v1"
 READ_CHUNK_BYTES = 65536
 MAX_GLOB_BYTES = 512
 MAX_PATH_BYTES = 4096
@@ -234,9 +237,9 @@ class FileTooLarge(Exception):
 
 
 async def read_text_file_chunked(
-    path: Path, *, cancel: CancelToken, started: float
+    path: Path, *, cancel: CancelToken, started: float, max_bytes: int = MAX_FILE_BYTES
 ) -> str | None:
-    """分块读取并整文件校验编码; 实际读取不超过 MAX_FILE_BYTES+1 字节.
+    """分块读取并整文件校验编码; 实际读取不超过 max_bytes+1 字节.
 
     预 stat 只是廉价预筛: 读取时文件仍可能增长, 因此这里按实际消耗的字节收口,
     超限抛 FileTooLarge 而不是把部分内容当完整文件。每块先协作让出 event loop
@@ -251,12 +254,12 @@ async def read_text_file_chunked(
             first = True
             while True:
                 await _yield_and_check(cancel, started)
-                chunk = handle.read(min(READ_CHUNK_BYTES, MAX_FILE_BYTES + 1 - total))
+                chunk = handle.read(min(READ_CHUNK_BYTES, max_bytes + 1 - total))
                 if not chunk:
                     break
                 total += len(chunk)
-                if total > MAX_FILE_BYTES:
-                    raise FileTooLarge(f"{path} exceeds {MAX_FILE_BYTES} bytes while reading")
+                if total > max_bytes:
+                    raise FileTooLarge(f"{path} exceeds {max_bytes} bytes while reading")
                 if first:
                     first = False
                     if chunk.startswith(codecs.BOM_UTF8):
@@ -271,6 +274,45 @@ async def read_text_file_chunked(
 
 
 # --- 范围解析 ---
+
+
+def _resolve_output_artifact(workspace: Workspace, raw_path: str) -> Path | None:
+    """若 raw_path 直指 workspace.output_dir 内的单个普通非 reparse 工件文件则返回其规范路径.
+
+    只放行 output_dir 直属常规文件 (不含目录、子目录或任何符号链接/junction),
+    用于直接检索 powershell/check 落盘的大输出日志而不放宽工作区外搜索边界。
+    """
+    if not isinstance(raw_path, str) or not raw_path:
+        raise SearchError("invalid_path", "path must be a nonempty string")
+    if len(raw_path.encode("utf-8")) > MAX_PATH_BYTES:
+        raise SearchError("invalid_path", f"path exceeds {MAX_PATH_BYTES} UTF-8 bytes")
+    if "\x00" in raw_path or "\n" in raw_path or "\r" in raw_path:
+        raise SearchError("invalid_path", "path must not contain control characters")
+    candidate = workspace.resolve(raw_path)
+    output_dir = workspace.output_dir
+    if str(candidate.parent).casefold() != str(output_dir).casefold():
+        return None
+    dir_stat = _lstat(output_dir)
+    if dir_stat is None:
+        raise SearchError("not_found", f"output artifact directory does not exist: {output_dir}")
+    if not stat.S_ISDIR(dir_stat.st_mode) or is_reparse(dir_stat):
+        raise SearchError("reparse_path", "output artifact directory is unavailable or redirected")
+    if Path(os.path.realpath(output_dir)) != output_dir:
+        raise SearchError("reparse_path", "output artifact directory traverses a reparse point")
+    file_stat = _lstat(candidate)
+    if file_stat is None:
+        raise SearchError("not_found", f"path does not exist: {candidate}")
+    if is_reparse(file_stat):
+        raise SearchError(
+            "reparse_path",
+            f"path traverses a reparse point ({candidate.name!r}); search does not follow it",
+        )
+    if not stat.S_ISREG(file_stat.st_mode):
+        raise SearchError("invalid_path", f"output artifact path is not a regular file: {candidate}")
+    resolved = Path(os.path.realpath(candidate))
+    if str(resolved.parent).casefold() != str(output_dir).casefold():
+        raise SearchError("reparse_path", "output artifact resolves outside the output directory")
+    return resolved
 
 
 def resolve_scope(
@@ -405,6 +447,24 @@ async def run_grep(
         except (regex_engine.error, KeyError, RecursionError) as exc:
             raise SearchError("invalid_pattern", f"invalid regular expression: {exc}") from exc
     include_glob = (parse_include_glob(include),)
+    artifact = _resolve_output_artifact(workspace, raw_path)
+    if artifact is not None:
+        return await _run_grep_artifact(
+            workspace,
+            artifact,
+            pattern=pattern,
+            raw_path=raw_path,
+            include=include,
+            include_glob=include_glob,
+            needle=needle,
+            expression=expression,
+            ignore_case=ignore_case,
+            regex=regex,
+            context=context,
+            limit=limit,
+            cancel=cancel,
+            started=started,
+        )
     record = await _list_inventory(inventory, cancel, started)
     scope = resolve_scope(workspace, record, raw_path)
     skipped = {
@@ -483,6 +543,104 @@ async def run_grep(
         f"ignore_case={str(ignore_case).lower()} context={context} limit={limit} "
         f"root={_json(str(workspace.root))} files={len(scope.files)} "
         f"policy={record.policy_id} excluded={record.excluded_count}]"
+    )
+    rendered = _render(
+        header=header,
+        rows=rows,
+        shown=shown,
+        truncated=truncated,
+        reason=reason,
+        skipped=skipped,
+        no_match_text=NO_MATCHES_TEXT,
+    )
+    return rendered, skipped
+
+
+async def _run_grep_artifact(
+    workspace: Workspace,
+    artifact: Path,
+    *,
+    pattern: str,
+    raw_path: str,
+    include: str,
+    include_glob: tuple[re.Pattern[str], ...],
+    needle: str,
+    expression,
+    ignore_case: bool,
+    regex: bool,
+    context: int,
+    limit: int,
+    cancel: CancelToken,
+    started: float,
+) -> tuple[Rendered, dict[str, int]]:
+    skipped = {
+        "missing": 0,
+        "reparse": 0,
+        "not_regular": 0,
+        "too_large": 0,
+        "non_text": 0,
+    }
+    rows: list[str] = []
+    shown = 0
+    truncated = False
+    reason: str | None = None
+    display_path = str(artifact)
+    await _yield_and_check(cancel, started)
+    if matches_any(include_glob, artifact.name):
+        try:
+            size = artifact.stat().st_size
+        except OSError as exc:
+            raise SearchError("path_unreadable", f"cannot stat {artifact}: {exc}") from exc
+        if size > ARTIFACT_MAX_FILE_BYTES:
+            skipped["too_large"] += 1
+        else:
+            try:
+                text = await read_text_file_chunked(
+                    artifact, cancel=cancel, started=started, max_bytes=ARTIFACT_MAX_FILE_BYTES
+                )
+            except FileTooLarge:
+                skipped["too_large"] += 1
+                text = None
+            except OSError as exc:
+                raise SearchError("path_unreadable", f"cannot read {artifact}: {exc}") from exc
+            if text is None and skipped["too_large"] == 0:
+                skipped["non_text"] += 1
+            elif text is not None:
+                if expression is None:
+                    hits = _match_lines(text, needle, ignore_case)
+                else:
+                    hits = []
+                    for number, line in enumerate(text.splitlines(), 1):
+                        await _yield_and_check(cancel, started)
+                        remaining = max(0.0, QUERY_TIMEOUT_S - (time.monotonic() - started))
+                        try:
+                            if expression.search(line, timeout=remaining) is not None:
+                                hits.append(number)
+                        except TimeoutError as exc:
+                            raise SearchError("timeout", "search query deadline exceeded") from exc
+                if hits:
+                    remaining = limit
+                    for block in _group_hits(display_path, text.splitlines(), hits, context):
+                        if remaining <= 0:
+                            truncated = True
+                            reason = reason or "limit"
+                            break
+                        matched_before = len(block.matched)
+                        block, taken = _cap_block(block, remaining, context)
+                        rows.append(_render_block(workspace, block, display_path=display_path))
+                        shown += taken
+                        remaining -= taken
+                        if taken < matched_before:
+                            truncated = True
+                            reason = reason or "limit"
+                            break
+    _checkpoint(cancel, started)
+    header = (
+        f"[grep pattern={_json(pattern)} path={_json(raw_path)} include={_json(include)} "
+        f"regex={str(regex).lower()} "
+        f"ignore_case={str(ignore_case).lower()} context={context} limit={limit} "
+        f"root={_json(str(workspace.output_dir))} files=1 "
+        f"policy={ARTIFACT_POLICY_ID} excluded=0]"
     )
     rendered = _render(
         header=header,
@@ -616,8 +774,8 @@ def _display_path(workspace: Workspace, relative: str) -> str:
     return relative
 
 
-def _render_block(workspace: Workspace, block: Block) -> str:
-    path_text = _display_path(workspace, block.relative_path)
+def _render_block(workspace: Workspace, block: Block, *, display_path: str | None = None) -> str:
+    path_text = display_path if display_path is not None else _display_path(workspace, block.relative_path)
     if len(block.lines) == 1 and len(block.matched) == 1:
         number, line = block.lines[0]
         text, clipped_flag = _clip_match_text(line)

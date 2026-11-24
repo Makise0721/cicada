@@ -291,3 +291,36 @@ async def test_regex_matching_respects_the_query_deadline(workspace, monkeypatch
     assert "deadline exceeded" in result.content
     assert result.details is None
     assert elapsed < 1.5
+
+
+async def test_grep_searches_saved_output_artifact_outside_workspace_and_blocks_escape(tmp_path):
+    """允许直接搜索 runtime outputs 目录直属工件 (无需 Git), 但严格禁止越界或扫目录."""
+    ws_root = tmp_path / "plain_ws"
+    ws_root.mkdir()
+    state_dir = tmp_path / "external_state"
+    ws = Workspace.create(ws_root, data_dir=state_dir)
+    artifact = ws.new_output_file("powershell-output")
+    artifact.write_text(
+        "line1 ok\nFAILED tests/test_a.py::test_one\nE   AssertionError: boom\nline4 ok\n",
+        encoding="utf-8",
+    )
+    sibling = state_dir / "secret.txt"
+    sibling.write_text("FAILED secret\n", encoding="utf-8")
+    nested_dir = ws.output_dir / "sub"
+    nested_dir.mkdir()
+    nested = nested_dir / "nested.txt"
+    nested.write_text("FAILED nested\n", encoding="utf-8")
+
+    tool = tool_for(ws)
+    ok = await run(tool, pattern="FAILED|AssertionError", path=str(artifact), context=1)
+    assert ok.is_error is False
+    assert "policy=cicada-output-artifact-v1" in ok.content
+    assert ok.details["shown"] == 2
+    row = json.loads(next(line for line in ok.content.splitlines() if line.startswith("{")))
+    assert row["path"] == str(artifact)
+    assert row["lines"] == "1-4"
+
+    # output_dir 本身、兄弟路径、子目录文件均拒绝
+    for bad in (str(ws.output_dir), str(sibling), str(nested), str(ws.output_dir / ".." / "secret.txt")):
+        denied = await run(tool, pattern="FAILED", path=bad)
+        assert denied.is_error is True
