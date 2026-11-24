@@ -324,3 +324,21 @@ async def test_grep_searches_saved_output_artifact_outside_workspace_and_blocks_
     for bad in (str(ws.output_dir), str(sibling), str(nested), str(ws.output_dir / ".." / "secret.txt")):
         denied = await run(tool, pattern="FAILED", path=bad)
         assert denied.is_error is True
+
+
+async def test_grep_oversized_output_artifact_reports_incomplete_and_guides_read(tmp_path, monkeypatch):
+    """超过 4 MiB 上限的输出工件不得假报 complete=true / No matches."""
+    ws_root = tmp_path / "plain_ws"
+    ws_root.mkdir()
+    ws = Workspace.create(ws_root, data_dir=tmp_path / "state")
+    artifact = ws.new_output_file("big-output")
+    artifact.write_text("x" * 2048, encoding="utf-8")
+    monkeypatch.setattr(search, "ARTIFACT_MAX_FILE_BYTES", 512)
+
+    res = await run(tool_for(ws), pattern="x", path=str(artifact))
+    assert res.is_error is False
+    assert res.details["truncated"] is True
+    assert res.details["complete"] is False
+    assert res.details["truncation_reason"] == "too_large"
+    assert "4 MiB grep limit" in res.content
+    assert "use read with offset/limit" in res.content

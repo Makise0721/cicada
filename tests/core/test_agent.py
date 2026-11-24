@@ -557,3 +557,39 @@ async def test_concurrent_batch_outer_cancel_closes_history_without_orphan_tasks
     assert [r.call_id for r in tool_results] == ["c1", "c2", "c3"]
     assert all(r.is_error for r in tool_results)
     assert tool_results[2].content == "cancelled before execution"
+
+
+async def test_concurrent_child_cancelled_before_first_step_does_not_spin():
+    """复现审查 P1: 子任务尚未进入 _dispatch_concurrent 即被取消时, 不得在 shield 循环自旋."""
+    ro = _BarrierTool("ro")
+    model = FakeModel([
+        [
+            ToolCallEvent("c1", "ro", '{"id": "a"}'),
+            ToolCallEvent("c2", "ro", '{"id": "b"}'),
+            StreamDone("tool_use"),
+        ],
+    ])
+    agent = Agent(model=model, tools={"ro": ro}, concurrent_tools=("ro",))
+    loop = asyncio.get_running_loop()
+    orig_create_task = asyncio.create_task
+    spawned: list[asyncio.Task] = []
+
+    def intercept_create_task(coro, *args, **kwargs):
+        t = orig_create_task(coro, *args, **kwargs)
+        if getattr(coro, "__qualname__", "").endswith("_dispatch_concurrent"):
+            spawned.append(t)
+            # 在子任务首步执行前立即取消 (模拟 asyncio.run 关闭时的 _cancel_all_tasks)
+            t.cancel()
+        return t
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(asyncio, "create_task", intercept_create_task)
+    try:
+        result = await asyncio.wait_for(agent.run("shutdown race"), timeout=1.0)
+    finally:
+        monkeypatch.undo()
+    assert len(spawned) == 2
+    assert result.stop_reason == "aborted"
+    tool_results = [m.result for m in result.messages if isinstance(m, ToolResultMessage)]
+    assert [r.call_id for r in tool_results] == ["c1", "c2"]
+    assert all(r.is_error and r.content == "cancelled before execution" for r in tool_results)

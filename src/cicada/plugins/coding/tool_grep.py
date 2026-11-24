@@ -34,7 +34,7 @@ class GrepTool:
             name=TOOL_NAME,
             description=(
                 "Search text files in the Git-visible inventory (or a single saved output artifact "
-                "file in the runtime outputs directory). Matches line-based regular "
+                "file up to 4 MiB in the runtime outputs directory). Matches line-based regular "
                 "expressions (regex VERSION1, single-line) by default; pass regex=false for "
                 "literal substring matching. Results return workspace-relative POSIX paths "
                 "with 1-based line numbers that can be passed directly to read. "

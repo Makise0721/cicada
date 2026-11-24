@@ -423,6 +423,7 @@ class ApplicationSession:
         self._close_problems: list[str] = []
         self._undead_tasks: list[asyncio.Task] = []
         self._finalization_cleanup_errors: deque[dict] = deque(maxlen=32)
+        self._core_detached = False
         self._unsubscribe_core = app.agent.subscribe(self._on_core_event)
 
     # --- 只读快照 ------------------------------------------------------------------
@@ -1248,6 +1249,8 @@ class ApplicationSession:
 
     def _record_subagent_model_call(self, event: ModelCallCompleted) -> None:
         """子 Agent 模型调用计量回流: 进进程累计、当前请求持久化与实时 UI 订阅."""
+        if self._core_detached or self._closed:
+            return
         self._process_model_calls.append(event)
         self._request_subagent_calls.append(event)
         self._notify(AgentEventReceived(event))
@@ -2668,6 +2671,7 @@ class ApplicationSession:
                     "the close supervision deadline; its result is unconfirmed"
                 )
         # 解除核心到应用的订阅; 应用 observer 保留到 ApplicationClosed 送达后
+        self._core_detached = True
         self._unsubscribe_core()
         stop_error: str | None = None
         try:

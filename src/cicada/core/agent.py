@@ -295,27 +295,35 @@ class Agent:
                 asyncio.create_task(self._dispatch_concurrent(call, run_id, cancel, semaphore))
                 for call in batch
             ]
-            gather_fut = asyncio.gather(*tasks)
-            try:
-                while True:
-                    try:
-                        results = await asyncio.shield(gather_fut)
-                        break
-                    except asyncio.CancelledError:
-                        cancel.cancel()
-                        for task in tasks:
-                            if not task.done():
-                                task.cancel()
-                        current = asyncio.current_task()
-                        if current is not None and current.cancelling():
-                            current.uncancel()
-            except BaseException:
-                for task in tasks:
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-                raise
-            for result in results:
+            # return_exceptions=True 防止任一子任务在进入 try 块前被外部取消时把
+            # gather_fut 自身置为 CANCELLED 而在 shield 循环里忙等自旋。
+            gather_fut = asyncio.gather(*tasks, return_exceptions=True)
+            while True:
+                try:
+                    raw_results = await asyncio.shield(gather_fut)
+                    break
+                except asyncio.CancelledError:
+                    cancel.cancel()
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    current = asyncio.current_task()
+                    if current is not None and current.cancelling():
+                        current.uncancel()
+            for item in raw_results:
+                if isinstance(item, BaseException) and not isinstance(item, asyncio.CancelledError):
+                    raise item
+            for call, item in zip(batch, raw_results, strict=True):
+                if isinstance(item, asyncio.CancelledError):
+                    cancel.cancel()
+                    result = ToolResult(
+                        call_id=call.id,
+                        name=call.name,
+                        content="cancelled before execution",
+                        is_error=True,
+                    )
+                else:
+                    result = item
                 self._finish_call(session, run_id, result)
 
     def _prepare_call(

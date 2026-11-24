@@ -593,6 +593,8 @@ async def _run_grep_artifact(
             raise SearchError("path_unreadable", f"cannot stat {artifact}: {exc}") from exc
         if size > ARTIFACT_MAX_FILE_BYTES:
             skipped["too_large"] += 1
+            truncated = True
+            reason = "too_large"
         else:
             try:
                 text = await read_text_file_chunked(
@@ -600,6 +602,8 @@ async def _run_grep_artifact(
                 )
             except FileTooLarge:
                 skipped["too_large"] += 1
+                truncated = True
+                reason = "too_large"
                 text = None
             except OSError as exc:
                 raise SearchError("path_unreadable", f"cannot read {artifact}: {exc}") from exc
@@ -642,6 +646,11 @@ async def _run_grep_artifact(
         f"root={_json(str(workspace.output_dir))} files=1 "
         f"policy={ARTIFACT_POLICY_ID} excluded=0]"
     )
+    no_match_text = (
+        "Output artifact exceeds the 4 MiB grep limit; use read with offset/limit to inspect it."
+        if skipped["too_large"]
+        else NO_MATCHES_TEXT
+    )
     rendered = _render(
         header=header,
         rows=rows,
@@ -649,7 +658,7 @@ async def _run_grep_artifact(
         truncated=truncated,
         reason=reason,
         skipped=skipped,
-        no_match_text=NO_MATCHES_TEXT,
+        no_match_text=no_match_text,
     )
     return rendered, skipped
 

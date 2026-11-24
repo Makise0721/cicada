@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import itertools
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -131,6 +132,7 @@ class ExploreTool:
         self._inventory = inventory
         self._coordinator = coordinator
         self._max_turns = max_turns
+        self._run_seq = itertools.count(1)
 
     @property
     def spec(self) -> ToolSpec:
@@ -180,9 +182,10 @@ class ExploreTool:
         if raw_path is not None:
             try:
                 target = self._workspace.resolve_within_root(raw_path)
-            except PathNotAllowedError as exc:
+                exists = target.exists()
+            except (PathNotAllowedError, ValueError, OSError) as exc:
                 return ToolResult(call_id=ctx.call_id, name=TOOL_NAME, content=str(exc), is_error=True)
-            if not target.exists():
+            if not exists:
                 return ToolResult(
                     call_id=ctx.call_id, name=TOOL_NAME, content=f"path does not exist: {target}", is_error=True
                 )
@@ -204,7 +207,7 @@ class ExploreTool:
             concurrent_tools=_EXPLORE_CONCURRENT_TOOLS,
         )
 
-        namespaced_run_id = f"explore:{ctx.call_id}"
+        namespaced_run_id = f"explore:{next(self._run_seq)}:{ctx.call_id}"
 
         def forward_metrics(event: Event) -> None:
             if isinstance(event, ModelCallCompleted):

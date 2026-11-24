@@ -120,6 +120,16 @@ class DeepSeekModel:
             raise CostError('model already has a different cost allowance')
         self._cost_control = ledger
 
+    def clone_isolated(self) -> "DeepSeekModel":
+        """创建共享 client/凭据/CostLedger 但不污染主路由 cache_observation 的独立子实例."""
+        return DeepSeekModel(
+            self.client,
+            self.config,
+            self._api_key,
+            cost_control=self._cost_control,
+            identity_override=self._identity_override,
+        )
+
     @property
     def initial_binding(self) -> ModelBinding:
         summary_config = replace(self.config, think=False, max_tokens=min(SUMMARY_OUTPUT_TOKENS, self.config.max_tokens))

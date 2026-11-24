@@ -59,7 +59,7 @@ class ApplicationConfig:
     # 请求级快照与撤回 01 (C2): restore_capture 默认开启; 关闭时不安装捕获汇,
     # 编辑照常工作且不产生还原点 (受限环境出口)
     restore_capture: bool = True
-    # 执行安全边界 P0-1: 只读档只放行 read/glob/grep/outline/load_skill, 拒绝写入与任意命令
+    # 执行安全边界 P0-1: 只读档只放行 read/glob/grep/outline/explore/load_skill, 拒绝写入与任意命令
     read_only: bool = False
     # P0-1 审批档: 仅 powershell 在启动进程前等待用户决定; 默认仍为 unrestricted
     approval: bool = False

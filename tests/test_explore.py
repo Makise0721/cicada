@@ -110,11 +110,11 @@ async def test_explore_isolates_tools_preserves_read_before_edit_and_reports_met
         assert "must be read" in tool_results[1].content
         assert (ws_root / "app.py").read_text(encoding="utf-8") == "def greet():\n    return 'hello'\n"
 
-        # 计量回流: 父 3 次 + 子 2 次 = 5 次 ModelCallCompleted, 子调用 run_id 命名空间化
+        # 计量回流: 父 3 次 + 子 2 次 = 5 次 ModelCallCompleted, 子调用 run_id 含单调序号防跨轮冲突
         assert len(outcome.result.model_calls) == 5
         assert len(session.process_model_calls) == 5
         assert len(seen_calls) == 5
-        child_metrics = [c for c in outcome.result.model_calls if c.run_id == "explore:p1"]
+        child_metrics = [c for c in outcome.result.model_calls if c.run_id.startswith("explore:") and c.run_id.endswith(":p1")]
         assert len(child_metrics) == 2
         assert sum(c.metrics.input_tokens for c in child_metrics if c.metrics) == 130
     finally:
@@ -210,6 +210,20 @@ async def test_explore_bounds_path_max_turns_truncation_and_cancel(tmp_path):
     assert bad.is_error is True
     assert len(model.requests) == 0
 
+    bad_nul = await tool.execute({"question": "hi", "path": "a\x00b"}, ToolContext("c0b", CancelToken()))
+    assert bad_nul.is_error is True
+    assert len(model.requests) == 0
+
+    # 1b. 同 call_id 跨调用产生不同 namespaced run_id, 不触发 TUI 计量去重丢数
+    recorded_ids: list[str] = []
+    coord.bind_metrics_sink(lambda ev: recorded_ids.append(ev.run_id))
+    coord.bind_model_factory(lambda: FakeModel([[TextDelta("ok"), StreamDone("stop")]]))
+    r1 = await tool.execute({"question": "first"}, ToolContext("dup-id", CancelToken()))
+    r2 = await tool.execute({"question": "second"}, ToolContext("dup-id", CancelToken()))
+    assert not r1.is_error and not r2.is_error
+    assert len(recorded_ids) == 2 and len(set(recorded_ids)) == 2
+    coord.bind_metrics_sink(lambda _ev: None)
+
     # 2. 超长回答按 16 KiB UTF-8 有界截断
     big_model = FakeModel([[TextDelta("x" * 25000), StreamDone("stop")]])
     coord.bind_model_factory(lambda: big_model)
@@ -245,3 +259,70 @@ async def test_explore_bounds_path_max_turns_truncation_and_cancel(tmp_path):
     aborted = await asyncio.wait_for(task, timeout=2.0)
     assert aborted.is_error is True
     assert aborted.content == "cancelled during execution"
+
+
+async def test_explore_deepseek_clone_isolated_does_not_pollute_parent_cache_observation(tmp_path):
+    """复现审查 P2: DeepSeek 子实例独立观察, 不污染主路由 cache_observation."""
+    import httpx
+    from cicada.plugins.deepseek import DeepSeekConfig, deepseek_plugin
+
+    def _sse(text="", calls=(), in_tok=50, out_tok=10):
+        delta = {"content": text}
+        if calls:
+            delta["tool_calls"] = [
+                {
+                    "index": i,
+                    "id": cid,
+                    "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+                }
+                for i, (cid, name, args) in enumerate(calls)
+            ]
+        payload = {
+            "choices": [
+                {"index": 0, "delta": delta, "finish_reason": "tool_calls" if calls else "stop"}
+            ],
+            "usage": {"prompt_tokens": in_tok, "completion_tokens": out_tok},
+        }
+        return ("data: " + json.dumps(payload, ensure_ascii=False) + "\n\ndata: [DONE]\n\n").encode()
+
+    sse_calls = [
+        _sse(calls=[("p1", "explore", {"question": "hi"})], in_tok=50, out_tok=10),
+        _sse(text="found it", in_tok=30, out_tok=5),
+        _sse(text="done", in_tok=70, out_tok=5),
+    ]
+    idx = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal idx
+        body = sse_calls[idx]
+        idx += 1
+        return httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
+
+    ws_root = tmp_path / "repo"
+    ws_root.mkdir()
+    _init_git_repo(ws_root)
+    prompt, prompt_info = compose_system_prompt(ws_root)
+    session = await open_application(
+        ApplicationConfig(
+            workspace=ws_root,
+            model_plugin=deepseek_plugin(
+                DeepSeekConfig(think=False),
+                api_key="offline-test-key",
+                transport=httpx.MockTransport(handler),
+            ),
+            system_prompt=prompt,
+            prompt_info=prompt_info,
+            runtime_dir=tmp_path / "state",
+        )
+    )
+    try:
+        outcome = await session.execute("check cache")
+        assert outcome.result.stop_reason == "stop", outcome.result.error
+        obs = session.cache_observation
+        assert obs is not None
+        assert obs.sequence == 2  # 仅计主路由 2 次, 不含子 Agent 的 1 次
+        assert obs.changes == ("messages_extended",)
+        assert obs.preserved_messages == 1
+    finally:
+        await session.aclose()

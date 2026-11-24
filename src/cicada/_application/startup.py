@@ -345,7 +345,9 @@ async def open_application(
         def _make_explore_model():
             route = policy_state.get("model_route")
             live_binding = route.binding if route is not None else None
-            child_model = route if route is not None else raw_explore_base
+            base = live_binding.model if live_binding is not None else raw_explore_base
+            clone = getattr(base, "clone_isolated", None)
+            child_model = clone() if callable(clone) else base
             child_budget = live_binding.budget if live_binding is not None else budget_config
             if child_budget is not None:
                 child_model = BudgetPolicy(
