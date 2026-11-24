@@ -371,6 +371,7 @@ class ApplicationSession:
         self._receipt_owners: dict[str, tuple[str, str, str]] = {}
         self._request_receipts_before: frozenset[str] = frozenset()
         self._process_model_calls: list[ModelCallCompleted] = []
+        self._request_subagent_calls: list[ModelCallCompleted] = []
         self._process_summary_calls: list[SummaryOutcome] = []
         self._user_name = store.recovery_snapshot().user_name if store is not None else None
         self._epoch_id = epoch_id
@@ -1245,6 +1246,12 @@ class ApplicationSession:
             except Exception as exc:  # 通知异常不改变内核或验证权威
                 self.observer_errors.append(exc)
 
+    def _record_subagent_model_call(self, event: ModelCallCompleted) -> None:
+        """子 Agent 模型调用计量回流: 进进程累计、当前请求持久化与实时 UI 订阅."""
+        self._process_model_calls.append(event)
+        self._request_subagent_calls.append(event)
+        self._notify(AgentEventReceived(event))
+
     def _on_core_event(self, event: Event) -> None:
         if isinstance(event, ModelCallCompleted):
             self._process_model_calls.append(event)
@@ -1623,6 +1630,7 @@ class ApplicationSession:
         # (D9); 自动压缩需持久会话, 回调内判定后原样拒绝
         self._state = "executing"
         self._run_id = None
+        self._request_subagent_calls = []
         # token 已在接缝处建立 (03): 覆盖预估/自动压缩/begin/全部轮次;
         # 请求的落定信号由令牌持有, execute 归还所有权时一并落定
         self._notify(RequestPhaseChanged(None, "executing"))
@@ -1633,6 +1641,11 @@ class ApplicationSession:
             # 无捕获请求, 也经同一 closing 路径收尾。非持久/关闭捕获时零副作用。
             restore_opened = self._open_restore_capture()
             result = await self._app.agent.run(prompt, token, history=tuple(self._history))
+            if self._request_subagent_calls:
+                result = replace(
+                    result,
+                    model_calls=(*result.model_calls, *self._request_subagent_calls),
+                )
             # 内核结束 != 应用空闲: 显式进入收尾状态, 完成前不接受新请求 (T07);
             # closed 是终态, close 监督超时后的迟到完成不得改写它 (02-R-F1)
             if self._state != "closed":

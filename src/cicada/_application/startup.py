@@ -11,6 +11,7 @@ from typing import Callable
 
 from cicada.boot import App, BootError, bootstrap
 from cicada.execution_mode import CONCURRENT_READ_ONLY_TOOLS, ExecutionModeController, ExecutionModeTool
+from cicada.explore import ExploreCoordinator, explore_plugin
 from cicada.context_policy import BudgetPolicy, ContextProjection
 from cicada.core.cancel import CancelToken
 from cicada.costs import CostControlPort
@@ -76,7 +77,7 @@ from .session import (
 
 TOOL_CAPABILITIES = (
     "tool.read", "tool.edit", "tool.write", "tool.powershell", "tool.glob", "tool.grep",
-    "tool.outline",
+    "tool.outline", "tool.explore",
 )
 
 
@@ -97,6 +98,7 @@ def default_definitions(
     workspace: Path, model_plugin: PluginDefinition, plan: VerificationPlan | None = None,
     *, skills: SkillCatalogSnapshot | None = None, restore: bool = False,
     runtime_dir: Path | None = None,
+    explore_coordinator: ExploreCoordinator | None = None,
 ) -> list[PluginDefinition]:
     """内置 Coding 能力 + 模型插件 (+ 检查模式验证服务 + Skills 能力) 的启动名单.
 
@@ -117,6 +119,7 @@ def default_definitions(
         glob_plugin(),
         grep_plugin(),
         outline_plugin(),
+        explore_plugin(explore_coordinator if explore_coordinator is not None else ExploreCoordinator()),
     ]
     if plan is not None:
         definitions.append(verification_plugin(plan))
@@ -316,6 +319,8 @@ async def open_application(
         policy_state["budget_policy"] = budget
         return budget
 
+    explore_coordinator = ExploreCoordinator()
+
     def _model_policy(model, runtime):
         nonlocal config, budget_config, context_projection
         if config.cost_control is not None:
@@ -335,6 +340,27 @@ async def open_application(
             if context_projection is None:
                 context_projection = ContextProjection()
             model = policy_state["model_route"]
+        raw_explore_base = model
+
+        def _make_explore_model():
+            route = policy_state.get("model_route")
+            live_binding = route.binding if route is not None else None
+            child_model = route if route is not None else raw_explore_base
+            child_budget = live_binding.budget if live_binding is not None else budget_config
+            if child_budget is not None:
+                child_model = BudgetPolicy(
+                    child_model,
+                    child_budget,
+                    summarize=None,
+                    validate_request=live_binding.validate_request if live_binding is not None else None,
+                    token_counter=live_binding.token_counter if live_binding is not None else None,
+                    projection=None,
+                )
+            if config.workspace_overview:
+                child_model = WorkspaceOverviewPolicy(child_model, config.workspace_overview)
+            return child_model
+
+        explore_coordinator.bind_model_factory(_make_explore_model)
         if budget_config is not None:
             model = _make_budget_policy(model, binding)
         if config.workspace_overview:
@@ -400,13 +426,15 @@ async def open_application(
         definitions.extend(_bind_store_last_cleanup(
             default_definitions(config.workspace, config.model_plugin, plan,
                                 skills=config.skills, restore=restore_enabled,
-                                runtime_dir=config.runtime_dir)
+                                runtime_dir=config.runtime_dir,
+                                explore_coordinator=explore_coordinator)
         ))
     else:
         definitions.extend(
             default_definitions(config.workspace, config.model_plugin, plan,
                                 skills=config.skills, restore=restore_enabled,
-                                runtime_dir=config.runtime_dir)
+                                runtime_dir=config.runtime_dir,
+                                explore_coordinator=explore_coordinator)
         )
 
     if store is not None:
@@ -549,6 +577,7 @@ async def open_application(
             if _wired is not None:
                 _wired.set_auto_compact(session._auto_compact_for_request)
             coordinator.bind(session)
+            explore_coordinator.bind_metrics_sink(session._record_subagent_model_call)
         except ApplicationOpenError:
             await app.aclose()
             raise
@@ -572,6 +601,7 @@ async def open_application(
                 review_reader=app.runtime.capability(CHANGE_REVIEW_CAPABILITY),
                 mode_controller=mode_controller,
         )
+        explore_coordinator.bind_metrics_sink(session._record_subagent_model_call)
     if plan is None:
         return session
     try:

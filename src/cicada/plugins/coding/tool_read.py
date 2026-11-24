@@ -36,8 +36,9 @@ _PARTIAL_FOOTER = "[truncated=true reason=bytes partial_last_line=true next_offs
 
 
 class ReadTool:
-    def __init__(self, workspace: Workspace) -> None:
+    def __init__(self, workspace: Workspace, *, register_read_basis: bool = True) -> None:
         self._workspace = workspace
+        self._register_read_basis = register_read_basis
 
     @property
     def spec(self) -> ToolSpec:
@@ -157,8 +158,9 @@ class ReadTool:
         else:
             footer = f"[truncated=true reason={reason} next_offset={next_offset}]"
         content = "\n".join([header, *out_lines, footer])
-        # 成功生成结果才登记版本依据; 此后至返回不再有 await
-        self._workspace.files.remember_read(snapshot)
+        # 成功生成结果才登记版本依据; 此后至返回不再有 await (子 Agent 只读实例关闭登记, 保留 ADR 0010)
+        if self._register_read_basis:
+            self._workspace.files.remember_read(snapshot)
         return ToolResult(
             call_id=ctx.call_id,
             name="read",
@@ -172,7 +174,7 @@ class ReadTool:
                 "start_line": start_line,
                 "end_line": end_line,
                 "partial_last_line": partial_last_line,
-                "version_observed": True,
+                "version_observed": self._register_read_basis,
             },
         )
 

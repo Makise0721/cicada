@@ -27,10 +27,10 @@ from cicada.skills import (
     catalog_prompt_section,
 )
 
-PROMPT_VERSION = "builtin:p4-v3"
+PROMPT_VERSION = "builtin:p4-v4"
 MAX_INSTRUCTIONS_BYTES = 16 * 1024
 
-DEFAULT_TOOLS = ("read", "edit", "write", "powershell", "glob", "grep", "outline")
+DEFAULT_TOOLS = ("read", "edit", "write", "powershell", "glob", "grep", "outline", "explore")
 CHECK_TOOL = "check"
 
 # project-context-v1 C1: 启动层指令来源选择的固定 mode 词表; 仅供显示,
@@ -165,9 +165,15 @@ def build_builtin_prompt(
         "- Use glob to locate files and grep to search content (regular expressions are enabled by "
         "default; pass regex=false for literal matching). Their workspace-relative paths and line "
         "numbers can be passed directly to read or outline.",
+        "- Use explore only for broad, open-ended codebase reconnaissance spanning many files when "
+        "you do not yet know where the relevant code lives; when you already know the target file "
+        "or symbol, call outline, glob, grep, or read directly. explore does not register a read "
+        "version for edit.",
         "- Use edit with exact, unique old_text matches; keep changes minimal, precise, and group "
         "multiple edits to the same file in one call.",
-        "- Use powershell for running commands, builds, or tests (Windows, PowerShell 7 syntax).",
+        "- Use powershell for running commands, builds, or tests (Windows, PowerShell 7 syntax). "
+        "When powershell output is truncated and lists a [full output: ...] artifact path, inspect "
+        "it with grep or read instead of re-running the command.",
         "- After changing files, verify the result (re-read the file or run tests/checks) before reporting.",
         "- Report what you actually did and observed; do not claim success without evidence.",
         "- Respond in the user's language.",

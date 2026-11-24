@@ -19,7 +19,7 @@ Mode = Literal["read-only", "approval", "full"]
 MODES: tuple[Mode, ...] = ("read-only", "approval", "full")
 MODE_LABELS: dict[str, str] = {"read-only": "只读", "approval": "审批", "full": "完全"}
 CONCURRENT_READ_ONLY_TOOLS = frozenset({"read", "glob", "grep", "outline", "load_skill"})
-READ_ONLY_TOOLS = CONCURRENT_READ_ONLY_TOOLS
+READ_ONLY_TOOLS = CONCURRENT_READ_ONLY_TOOLS | frozenset({"explore"})
 READ_ONLY_DENIED = "read-only mode: tool '{name}' is unavailable"
 
 
