@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
 import os
 import re
@@ -303,93 +304,102 @@ class OutlineTool:
         except PathNotAllowedError as exc:
             return self._error(ctx, str(exc))
 
-        try:
-            info = os.stat(target)
-        except FileNotFoundError:
-            return self._error(ctx, f"file not found: {target}")
-        except OSError as exc:
-            return self._error(ctx, f"cannot stat {target}: {exc}")
-        if stat.S_ISDIR(info.st_mode):
-            return self._error(ctx, f"path is a directory: {target}")
-        if not stat.S_ISREG(info.st_mode):
-            return self._error(ctx, f"path is not a regular file: {target}")
-        if info.st_size > MAX_FILE_BYTES:
-            return self._error(
-                ctx,
-                f"file exceeds {MAX_FILE_BYTES} byte outline limit ({info.st_size} bytes): {target}",
-            )
-
-        try:
-            with open(target, "rb") as handle:
-                data = handle.read(MAX_FILE_BYTES + 1)
-        except OSError as exc:
-            return self._error(ctx, f"cannot read {target}: {exc}")
+        outcome = await asyncio.to_thread(
+            _build_outline_sync, self._workspace.root, target, max_items
+        )
         ctx.cancel.throw_if_cancelled()
-        if len(data) > MAX_FILE_BYTES:
-            return self._error(ctx, f"file exceeds {MAX_FILE_BYTES} byte outline limit: {target}")
-        if b"\x00" in data or any(data.startswith(magic) for magic in _BINARY_MAGIC):
-            return self._error(ctx, f"binary content is not readable: {target}")
-        try:
-            text = data.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            return self._error(ctx, f"file is not valid UTF-8 text: {target}")
-
-        lines = text.splitlines()
-        total_lines = len(lines)
-        suffix = target.suffix.casefold()
-        fallback: str | None = None
-        if suffix in _PYTHON_SUFFIXES:
-            try:
-                items = _extract_python_ast(text)
-                parser = "ast"
-            except (SyntaxError, RecursionError, ValueError):
-                items = _extract_heuristic(lines)
-                parser = "heuristic"
-                fallback = "syntax_error"
-        elif suffix in _MARKDOWN_SUFFIXES:
-            items = _extract_markdown(lines)
-            parser = "heuristic"
-        else:
-            items = _extract_heuristic(lines)
-            parser = "heuristic"
-
-        total_symbols = len(items)
-        truncated_by_limit = total_symbols > max_items
-        formatted = [item.format() for item in items[:max_items]]
-        rel_parts = target.parts[len(self._workspace.root.parts):]
-        display = PurePosixPath(*rel_parts).as_posix() if rel_parts else target.name
-        display_header = _clip_utf8_bytes(display, 512)
-        header = (
-            f"[outline file={json.dumps(display_header, ensure_ascii=False)} "
-            f"total_lines={total_lines} parser={parser}"
-            + (f" fallback={fallback}" if fallback else "")
-            + "]"
-        )
-        content, shown, truncated, reason = _render_outline(
-            header=header,
-            lines=formatted,
-            total_symbols=total_symbols,
-            truncated_by_limit=truncated_by_limit,
-        )
+        if isinstance(outcome, str):
+            return self._error(ctx, outcome)
+        content, details = outcome
         return ToolResult(
             call_id=ctx.call_id,
             name=TOOL_NAME,
             content=content,
-            details={
-                "path": display,
-                "total_lines": total_lines,
-                "parser": parser,
-                "shown": shown,
-                "total_symbols": total_symbols,
-                "truncated": truncated,
-                "complete": not truncated,
-                "truncation_reason": reason,
-            },
+            details=details,
         )
 
     @staticmethod
     def _error(ctx: ToolContext, message: str) -> ToolResult:
         return ToolResult(call_id=ctx.call_id, name=TOOL_NAME, content=message, is_error=True)
+
+
+def _build_outline_sync(
+    workspace_root: Path, target: Path, max_items: int
+) -> tuple[str, dict[str, Any]] | str:
+    try:
+        info = os.stat(target)
+    except FileNotFoundError:
+        return f"file not found: {target}"
+    except OSError as exc:
+        return f"cannot stat {target}: {exc}"
+    if stat.S_ISDIR(info.st_mode):
+        return f"path is a directory: {target}"
+    if not stat.S_ISREG(info.st_mode):
+        return f"path is not a regular file: {target}"
+    if info.st_size > MAX_FILE_BYTES:
+        return f"file exceeds {MAX_FILE_BYTES} byte outline limit ({info.st_size} bytes): {target}"
+
+    try:
+        with open(target, "rb") as handle:
+            data = handle.read(MAX_FILE_BYTES + 1)
+    except OSError as exc:
+        return f"cannot read {target}: {exc}"
+    if len(data) > MAX_FILE_BYTES:
+        return f"file exceeds {MAX_FILE_BYTES} byte outline limit: {target}"
+    if b"\x00" in data or any(data.startswith(magic) for magic in _BINARY_MAGIC):
+        return f"binary content is not readable: {target}"
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return f"file is not valid UTF-8 text: {target}"
+
+    lines = text.splitlines()
+    total_lines = len(lines)
+    suffix = target.suffix.casefold()
+    fallback: str | None = None
+    if suffix in _PYTHON_SUFFIXES:
+        try:
+            items = _extract_python_ast(text)
+            parser = "ast"
+        except (SyntaxError, RecursionError, ValueError):
+            items = _extract_heuristic(lines)
+            parser = "heuristic"
+            fallback = "syntax_error"
+    elif suffix in _MARKDOWN_SUFFIXES:
+        items = _extract_markdown(lines)
+        parser = "heuristic"
+    else:
+        items = _extract_heuristic(lines)
+        parser = "heuristic"
+
+    total_symbols = len(items)
+    truncated_by_limit = total_symbols > max_items
+    formatted = [item.format() for item in items[:max_items]]
+    rel_parts = target.parts[len(workspace_root.parts):]
+    display = PurePosixPath(*rel_parts).as_posix() if rel_parts else target.name
+    display_header = _clip_utf8_bytes(display, 512)
+    header = (
+        f"[outline file={json.dumps(display_header, ensure_ascii=False)} "
+        f"total_lines={total_lines} parser={parser}"
+        + (f" fallback={fallback}" if fallback else "")
+        + "]"
+    )
+    content, shown, truncated, reason = _render_outline(
+        header=header,
+        lines=formatted,
+        total_symbols=total_symbols,
+        truncated_by_limit=truncated_by_limit,
+    )
+    return content, {
+        "path": display,
+        "total_lines": total_lines,
+        "parser": parser,
+        "shown": shown,
+        "total_symbols": total_symbols,
+        "truncated": truncated,
+        "complete": not truncated,
+        "truncation_reason": reason,
+    }
 
 
 def outline_plugin() -> PluginDefinition:

@@ -162,9 +162,12 @@ class FileAccess:
     # ---- 读取 ----
 
     async def read(self, raw_path: str, cancel: CancelToken) -> ReadSnapshot:
-        """稳定读取: 句柄 fstat 前后与路径核对一致才返回完整字节快照."""
+        """稳定读取: 句柄 fstat 前后与路径核对一致才返回完整字节快照 (线程执行不阻塞事件循环)."""
+        cancel.throw_if_cancelled()
         path = self._workspace.resolve(raw_path).resolve()
-        return self._stable_read(path)
+        snapshot = await asyncio.to_thread(self._stable_read, path)
+        cancel.throw_if_cancelled()
+        return snapshot
 
     def remember_read(self, snapshot: ReadSnapshot) -> None:
         """成功生成 read 结果后登记版本依据 (调用前后不得插入 await)."""

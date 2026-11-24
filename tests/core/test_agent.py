@@ -408,3 +408,152 @@ async def test_subscriber_error_does_not_lose_model_call_records():
     assert len(result.model_calls) == 1
     assert len(agent.subscriber_errors) > 0
     assert sum(isinstance(e, ModelCallCompleted) for e in seen) == 1
+
+
+class _BarrierTool:
+    """并发探针工具: 统计峰值并发、按指定延迟完成、记录起止顺序."""
+
+    def __init__(self, name: str, *, gate: asyncio.Event | None = None, expected_parallel: int = 0) -> None:
+        from cicada.core.ports import ToolSpec
+
+        self._spec = ToolSpec(
+            name=name,
+            description="probe",
+            parameters={
+                "type": "object",
+                "properties": {"id": {"type": "string"}, "delay": {"type": "number"}},
+                "required": ["id"],
+                "additionalProperties": False,
+            },
+        )
+        self.gate = gate
+        self.expected_parallel = expected_parallel
+        self.active = 0
+        self.peak = 0
+        self.order: list[str] = []
+        self.entered = asyncio.Event()
+
+    @property
+    def spec(self):
+        return self._spec
+
+    async def execute(self, arguments, ctx):
+        from cicada.core.messages import ToolResult
+
+        label = arguments["id"]
+        self.order.append(f"start:{label}")
+        self.active += 1
+        self.peak = max(self.peak, self.active)
+        if self.expected_parallel and self.active >= self.expected_parallel:
+            self.entered.set()
+        try:
+            if self.gate is not None:
+                wait_gate = asyncio.create_task(self.gate.wait())
+                wait_cancel = asyncio.create_task(ctx.cancel.wait())
+                done, pending = await asyncio.wait(
+                    {wait_gate, wait_cancel}, return_when=asyncio.FIRST_COMPLETED
+                )
+                for p in pending:
+                    p.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                if ctx.cancel.cancelled:
+                    raise asyncio.CancelledError()
+            delay = arguments.get("delay", 0.0)
+            if delay > 0:
+                await asyncio.sleep(delay)
+            self.order.append(f"end:{label}")
+            return ToolResult(call_id=ctx.call_id, name=self._spec.name, content=f"ok:{label}")
+        finally:
+            self.active -= 1
+
+
+async def test_concurrent_tools_overlap_and_preserve_declared_order():
+    ro = _BarrierTool("ro", expected_parallel=2)
+    mut = _BarrierTool("mut")
+    model = FakeModel([
+        [
+            ToolCallEvent("c1", "ro", '{"id": "a", "delay": 0.06}'),
+            ToolCallEvent("c2", "ro", '{"id": "b", "delay": 0.01}'),
+            ToolCallEvent("c3", "mut", '{"id": "m", "delay": 0.01}'),
+            ToolCallEvent("c4", "ro", '{"id": "c", "delay": 0.04}'),
+            ToolCallEvent("c5", "ro", '{"id": "d", "delay": 0.01}'),
+            StreamDone("tool_use"),
+        ],
+        [TextDelta("done"), StreamDone("stop")],
+    ])
+    agent = Agent(
+        model=model,
+        tools={"ro": ro, "mut": mut},
+        concurrent_tools=("ro",),
+    )
+    events = []
+    agent.subscribe(events.append)
+    result = await agent.run("parallel")
+    assert result.stop_reason == "stop"
+    # 真正重叠并发, 且 mut 作为串行屏障夹在两段 ro 之间
+    assert ro.peak == 2
+    assert mut.peak == 1
+    assert ro.order.index("end:a") < ro.order.index("start:c")
+    assert ro.order.index("end:b") < ro.order.index("start:c")
+    # 规范历史与 ToolCompleted 严格保持声明顺序 (即使 b 比 a 先完成)
+    tool_results = [m.result for m in result.messages if isinstance(m, ToolResultMessage)]
+    assert [r.call_id for r in tool_results] == ["c1", "c2", "c3", "c4", "c5"]
+    assert [r.content for r in tool_results] == ["ok:a", "ok:b", "ok:m", "ok:c", "ok:d"]
+    completed_ids = [e.result.call_id for e in events if isinstance(e, ToolCompleted)]
+    assert completed_ids == ["c1", "c2", "c3", "c4", "c5"]
+
+
+async def test_concurrent_tools_respect_max_concurrency_and_validation():
+    ro = _BarrierTool("ro")
+    model = FakeModel([
+        [
+            ToolCallEvent("c1", "ro", '{"id": "1", "delay": 0.03}'),
+            ToolCallEvent("c2", "ro", '{"bad": true}'),  # schema failure: no ToolStarted
+            ToolCallEvent("c3", "ro", '{"id": "2", "delay": 0.03}'),
+            ToolCallEvent("c4", "ro", '{"id": "3", "delay": 0.03}'),
+            StreamDone("tool_use"),
+        ],
+        [StreamDone("stop")],
+    ])
+    agent = Agent(
+        model=model,
+        tools={"ro": ro},
+        concurrent_tools=("ro",),
+        max_tool_concurrency=2,
+    )
+    events = []
+    agent.subscribe(events.append)
+    result = await agent.run("bounded")
+    assert result.stop_reason == "stop"
+    assert ro.peak == 2
+    started_ids = [e.call_id for e in events if isinstance(e, ToolStarted)]
+    assert "c2" not in started_ids and set(started_ids) == {"c1", "c3", "c4"}
+    tool_results = [m.result for m in result.messages if isinstance(m, ToolResultMessage)]
+    assert [r.call_id for r in tool_results] == ["c1", "c2", "c3", "c4"]
+    assert tool_results[1].is_error and "validation" in tool_results[1].content
+
+
+async def test_concurrent_batch_outer_cancel_closes_history_without_orphan_tasks():
+    gate = asyncio.Event()
+    ro = _BarrierTool("ro", gate=gate, expected_parallel=2)
+    mut = _BarrierTool("mut")
+    model = FakeModel([
+        [
+            ToolCallEvent("c1", "ro", '{"id": "a"}'),
+            ToolCallEvent("c2", "ro", '{"id": "b"}'),
+            ToolCallEvent("c3", "mut", '{"id": "never"}'),
+            StreamDone("tool_use"),
+        ],
+    ])
+    agent = Agent(model=model, tools={"ro": ro, "mut": mut}, concurrent_tools=("ro",))
+    task = asyncio.create_task(agent.run("cancel me"))
+    await asyncio.wait_for(ro.entered.wait(), timeout=2.0)
+    task.cancel()
+    result = await asyncio.wait_for(task, timeout=2.0)
+    assert result.stop_reason == "aborted"
+    assert ro.active == 0  # 所有并发子任务已被彻底回收
+    assert mut.order == []  # 后续屏障未执行
+    tool_results = [m.result for m in result.messages if isinstance(m, ToolResultMessage)]
+    assert [r.call_id for r in tool_results] == ["c1", "c2", "c3"]
+    assert all(r.is_error for r in tool_results)
+    assert tool_results[2].content == "cancelled before execution"

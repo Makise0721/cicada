@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Callable
 
 from cicada.boot import App, BootError, bootstrap
-from cicada.execution_mode import ExecutionModeController, ExecutionModeTool
+from cicada.execution_mode import CONCURRENT_READ_ONLY_TOOLS, ExecutionModeController, ExecutionModeTool
 from cicada.context_policy import BudgetPolicy, ContextProjection
 from cicada.core.cancel import CancelToken
 from cicada.costs import CostControlPort
@@ -421,6 +421,7 @@ async def open_application(
                 model_policy=model_policy,
                 tool_policy=tool_policy,
                 max_turns=config.max_turns,
+                concurrent_tools=CONCURRENT_READ_ONLY_TOOLS,
             )
         except BootError as exc:
             await store.aclose()
@@ -437,6 +438,7 @@ async def open_application(
                 model_policy=model_policy,
                 tool_policy=tool_policy,
                 max_turns=config.max_turns,
+                concurrent_tools=CONCURRENT_READ_ONLY_TOOLS,
             )
         except BootError as exc:
             raise ApplicationOpenError(f"boot failed: {exc}") from exc

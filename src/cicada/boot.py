@@ -5,11 +5,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 import inspect
 
-from cicada.core.agent import Agent
+from cicada.core.agent import Agent, DEFAULT_MAX_TOOL_CONCURRENCY
 from cicada.core.ports import ModelPort, Tool
 from cicada.runtime.plugin import PluginDefinition
 from cicada.runtime.runtime import CapabilityError, PluginRuntime, StartupReport
@@ -43,11 +43,15 @@ async def bootstrap(
     model_policy: ModelPolicy | None = None,
     tool_policy: ToolPolicy | None = None,
     max_turns: int = 50,
+    concurrent_tools: Collection[str] = (),
+    max_tool_concurrency: int = DEFAULT_MAX_TOOL_CONCURRENCY,
 ) -> App:
     if not isinstance(system_prompt, str):
         raise TypeError(f"system_prompt must be str, got {type(system_prompt).__name__}")
     if isinstance(max_turns, bool) or not isinstance(max_turns, int) or max_turns <= 0:
         raise ValueError("max_turns must be a positive integer")
+    if isinstance(max_tool_concurrency, bool) or not isinstance(max_tool_concurrency, int) or max_tool_concurrency <= 0:
+        raise ValueError("max_tool_concurrency must be a positive integer")
     if model_policy is not None and not callable(model_policy):
         raise TypeError("model_policy must be a synchronous callable or None")
     if tool_policy is not None and not callable(tool_policy):
@@ -90,7 +94,14 @@ async def bootstrap(
                 raise BootError("model_policy did not return a ModelPort")
         return App(
             runtime=runtime,
-            agent=Agent(model=model, tools=tools, system_prompt=system_prompt, max_turns=max_turns),
+            agent=Agent(
+                model=model,
+                tools=tools,
+                system_prompt=system_prompt,
+                max_turns=max_turns,
+                concurrent_tools=concurrent_tools,
+                max_tool_concurrency=max_tool_concurrency,
+            ),
             report=report,
         )
     except BaseException as exc:

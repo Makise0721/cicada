@@ -1,4 +1,4 @@
-"""Agent 主循环: stream -> 顺序派发 -> 结果配对 -> 下一轮, 直至终止.
+"""Agent 主循环: stream -> 分批派发 (只读并发、非并发串行屏障) -> 声明序闭合 -> 下一轮, 直至终止.
 
 显式续写: run(history=...) 接受已闭合的结构化历史 (执行前校验, 零副作用拒绝);
 RunResult.messages 只含本次新增后缀; 系统提示独立于普通消息历史.
@@ -10,7 +10,7 @@ import asyncio
 import itertools
 import json
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 
 import jsonschema
@@ -63,16 +63,30 @@ class RunResult:
     model_calls: tuple[ModelCallCompleted, ...] = ()
 
 
+DEFAULT_MAX_TOOL_CONCURRENCY = 8
+
+
 class Agent:
     def __init__(
-        self, *, model: ModelPort, tools: Mapping[str, Tool], max_turns: int = 50, system_prompt: str = ""
+        self,
+        *,
+        model: ModelPort,
+        tools: Mapping[str, Tool],
+        max_turns: int = 50,
+        system_prompt: str = "",
+        concurrent_tools: Collection[str] = (),
+        max_tool_concurrency: int = DEFAULT_MAX_TOOL_CONCURRENCY,
     ) -> None:
         if not isinstance(system_prompt, str):
             raise TypeError(f"system_prompt must be str, got {type(system_prompt).__name__}")
+        if isinstance(max_tool_concurrency, bool) or not isinstance(max_tool_concurrency, int) or max_tool_concurrency <= 0:
+            raise ValueError("max_tool_concurrency must be a positive integer")
         self._model = model
         self._tools = dict(tools)
         self._max_turns = max_turns
         self._system_prompt = system_prompt
+        self._concurrent_tools = frozenset(concurrent_tools)
+        self._max_tool_concurrency = max_tool_concurrency
         self._subscribers: list[Callable[[Event], None]] = []
         self.subscriber_errors: list[BaseException] = []
         self._run_ids = itertools.count(1)
@@ -217,9 +231,7 @@ class Agent:
                     stop_reason, error = "error", "model signalled tool_use without any tool call"
                 break
 
-            for call in calls:
-                result = await self._dispatch(call, run_id, cancel)
-                self._finish_call(session, run_id, result)
+            await self._execute_call_group(session, run_id, calls, cancel)
             if cancel.cancelled:
                 stop_reason = "aborted"
                 break
@@ -268,7 +280,47 @@ class Agent:
             return collected(StreamDone("error", f"model stream raised: {exc}"))
         return collected(StreamDone("error", "model stream ended without terminal event"))
 
-    async def _dispatch(self, call: ToolCall, run_id: str, cancel: CancelToken) -> ToolResult:
+    async def _execute_call_group(
+        self, session: SessionState, run_id: str, calls: list[ToolCall], cancel: CancelToken
+    ) -> None:
+        """按连续并发段/串行屏障执行本轮工具调用, 结果严格按声明顺序闭合入历史."""
+        for is_concurrent, batch in _partition_call_batches(calls, self._concurrent_tools):
+            if not is_concurrent or len(batch) == 1 or cancel.cancelled:
+                for call in batch:
+                    result = await self._dispatch(call, run_id, cancel)
+                    self._finish_call(session, run_id, result)
+                continue
+            semaphore = asyncio.Semaphore(self._max_tool_concurrency)
+            tasks = [
+                asyncio.create_task(self._dispatch_concurrent(call, run_id, cancel, semaphore))
+                for call in batch
+            ]
+            gather_fut = asyncio.gather(*tasks)
+            try:
+                while True:
+                    try:
+                        results = await asyncio.shield(gather_fut)
+                        break
+                    except asyncio.CancelledError:
+                        cancel.cancel()
+                        for task in tasks:
+                            if not task.done():
+                                task.cancel()
+                        current = asyncio.current_task()
+                        if current is not None and current.cancelling():
+                            current.uncancel()
+            except BaseException:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+            for result in results:
+                self._finish_call(session, run_id, result)
+
+    def _prepare_call(
+        self, call: ToolCall, cancel: CancelToken
+    ) -> tuple[Tool, dict[str, object]] | ToolResult:
         if cancel.cancelled:
             return ToolResult(call_id=call.id, name=call.name, content="cancelled before execution", is_error=True)
         tool = self._tools.get(call.name)
@@ -284,6 +336,11 @@ class Agent:
             jsonschema.validate(arguments, tool.spec.parameters)
         except jsonschema.ValidationError as exc:
             return ToolResult(call_id=call.id, name=call.name, content=f"arguments failed validation: {exc.message}", is_error=True)
+        return tool, arguments
+
+    async def _execute_validated(
+        self, call: ToolCall, tool: Tool, arguments: dict[str, object], run_id: str, cancel: CancelToken
+    ) -> ToolResult:
         self._emit(ToolStarted(run_id, call.id, call.name))
         try:
             result = await tool.execute(arguments, ToolContext(call_id=call.id, cancel=cancel))
@@ -305,6 +362,37 @@ class Agent:
                 is_error=True,
             )
         return result
+
+    async def _dispatch(self, call: ToolCall, run_id: str, cancel: CancelToken) -> ToolResult:
+        prepared = self._prepare_call(call, cancel)
+        if isinstance(prepared, ToolResult):
+            return prepared
+        tool, arguments = prepared
+        return await self._execute_validated(call, tool, arguments, run_id, cancel)
+
+    async def _dispatch_concurrent(
+        self,
+        call: ToolCall,
+        run_id: str,
+        cancel: CancelToken,
+        semaphore: asyncio.Semaphore,
+    ) -> ToolResult:
+        prepared = self._prepare_call(call, cancel)
+        if isinstance(prepared, ToolResult):
+            return prepared
+        tool, arguments = prepared
+        started = False
+        try:
+            async with semaphore:
+                if cancel.cancelled:
+                    return ToolResult(
+                        call_id=call.id, name=call.name, content="cancelled before execution", is_error=True
+                    )
+                started = True
+                return await self._execute_validated(call, tool, arguments, run_id, cancel)
+        except asyncio.CancelledError:
+            message = "cancelled during execution" if started else "cancelled before execution"
+            return ToolResult(call_id=call.id, name=call.name, content=message, is_error=True)
 
     def _finish_call(self, session: SessionState, run_id: str, result: ToolResult) -> None:
         session.append(ToolResultMessage(result=result))
@@ -328,6 +416,27 @@ class Agent:
                 handler(event)
             except Exception as exc:  # 订阅者错误隔离: 不破坏主循环
                 self.subscriber_errors.append(exc)
+
+
+def _partition_call_batches(
+    calls: list[ToolCall], concurrent_tools: frozenset[str]
+) -> list[tuple[bool, list[ToolCall]]]:
+    """把同轮调用拆成连续并发段与串行屏障, 保持原始调用顺序."""
+    if not concurrent_tools:
+        return [(False, list(calls))]
+    batches: list[tuple[bool, list[ToolCall]]] = []
+    current_concurrent: list[ToolCall] = []
+    for call in calls:
+        if call.name in concurrent_tools:
+            current_concurrent.append(call)
+        else:
+            if current_concurrent:
+                batches.append((True, current_concurrent))
+                current_concurrent = []
+            batches.append((False, [call]))
+    if current_concurrent:
+        batches.append((True, current_concurrent))
+    return batches
 
 
 def _validate_call_group(calls: list[ToolCall]) -> str | None:
