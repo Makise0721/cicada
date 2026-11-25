@@ -433,3 +433,42 @@ async def test_git_symlink_stub_binds_payload_and_mode_without_following(repo):
     mode_changed = await snapshotter.capture(CancelToken())
     assert entries_of(mode_changed)["link"].sha256 == entry.sha256
     assert mode_changed.snapshot.snapshot_ref != first.snapshot.snapshot_ref
+
+
+async def test_snapshot_ancestor_cache_is_isolated_between_scans(repo):
+    """首轮扫描的祖先目录缓存不得跨轮复用：两轮之间把目录改为缺失或 junction 必须检出."""
+    sub = repo / "pkg"
+    sub.mkdir()
+    (sub / "a.txt").write_text("one", encoding="utf-8")
+    (sub / "b.txt").write_text("two", encoding="utf-8")
+    git(repo, "add", "pkg")
+
+    def wipe_pkg(root):
+        (root / "pkg" / "a.txt").unlink()
+        (root / "pkg" / "b.txt").unlink()
+        (root / "pkg").rmdir()
+
+    capture = await _capture_with_mutation(repo, wipe_pkg)
+    assert not capture.available
+    assert capture.failure_kind == "unstable"
+    assert capture.snapshot is None
+
+    # 恢复目录后再测两轮之间把目录替换为 junction。
+    sub.mkdir()
+    (sub / "a.txt").write_text("one", encoding="utf-8")
+    (sub / "b.txt").write_text("two", encoding="utf-8")
+    outside = repo.parent / "outside-pkg"
+    outside.mkdir()
+    (outside / "a.txt").write_text("one", encoding="utf-8")
+    (outside / "b.txt").write_text("two", encoding="utf-8")
+
+    def swap_to_junction(root):
+        wipe_pkg(root)
+        res = subprocess.run(["cmd", "/c", "mklink", "/J", str(root / "pkg"), str(outside)], capture_output=True)
+        if res.returncode != 0:
+            pytest.skip("junction creation unavailable on this host")
+
+    junction_capture = await _capture_with_mutation(repo, swap_to_junction)
+    assert not junction_capture.available
+    assert junction_capture.failure_kind == "reparse"
+    assert junction_capture.snapshot is None

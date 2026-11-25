@@ -55,7 +55,7 @@ MAX_PATHS = 10_000
 CAPTURE_DEADLINE_S = 60.0  # 两次扫描合计；大工作区在实时扫描/容器 I/O 下 10 秒不足
 READ_CHUNK_BYTES = 256 * 1024
 _CHECKPOINT_EVERY = 128
-_CONTENT_WORKERS = 4
+_CONTENT_WORKERS = 8
 # 让出控制权的时间间隔: 读取/哈希/比对都是同步工作, 且单条开销随文件系统与杀毒扫描而变,
 # 所以按**时间**让出而不是按条数 —— 单次连续占用 ≈ 本值 + 一条路径, 不随机器快慢漂移。
 _YIELD_AFTER_S = 0.01
@@ -82,23 +82,33 @@ class PathScopeLedger:
         self.policy_id = policy_id
         self.exclusions = exclusions
         self._paths: set[str] = set()
+        self._cached_paths: tuple[str, ...] | None = None
+        self._cached_scope_id: str | None = None
 
     @property
     def paths(self) -> tuple[str, ...]:
         """稳定排序的账本路径; 排序键与清单一致 (casefold, 原串)."""
-        return tuple(sorted(self._paths, key=lambda path: (path.casefold(), path)))
+        if self._cached_paths is None:
+            self._cached_paths = tuple(sorted(self._paths, key=lambda path: (path.casefold(), path)))
+        return self._cached_paths
 
     def observe(self, observed: frozenset[str]) -> None:
+        before = len(self._paths)
         self._paths |= observed
+        if len(self._paths) != before:
+            self._cached_paths = None
+            self._cached_scope_id = None
 
     @property
     def scope_id(self) -> str:
         """策略 + 排除名单 + 账本路径集合的稳定身份; 内容变化不改变范围身份."""
-        digest = hashlib.sha256()
-        _feed(digest, "cicada-scope", SCOPE_SCHEMA_VERSION, self.policy_id, self.exclusions)
-        for path in self.paths:
-            _feed(digest, path)
-        return f"scope-{digest.hexdigest()}"
+        if self._cached_scope_id is None:
+            digest = hashlib.sha256()
+            _feed(digest, "cicada-scope", SCOPE_SCHEMA_VERSION, self.policy_id, self.exclusions)
+            for path in self.paths:
+                _feed(digest, path)
+            self._cached_scope_id = f"scope-{digest.hexdigest()}"
+        return self._cached_scope_id
 
 
 class Snapshotter:
@@ -235,11 +245,11 @@ class Snapshotter:
             # ignored 都不能让"本 run 曾观察到"的路径退出范围。账本累计与"本次捕获
             # 是否产生可用证据"是两件事, 失败捕获不再回滚范围观察。
             self.ledger.observe(frozenset(observed))
-        observed |= set(self.ledger.paths)
-        paths = sorted(observed, key=lambda path: (path.casefold(), path))
+        paths = list(self.ledger.paths)
+        observed = frozenset(paths)
         self._checkpoint(cancel, deadline)
         if not paths:
-            return _LedgerScan({}, frozenset(observed), inventory.root)
+            return _LedgerScan({}, observed, inventory.root)
         stop = threading.Event()
         budget_lock = threading.Lock()
         total_bytes = 0
@@ -253,17 +263,20 @@ class Snapshotter:
                 total_bytes += size
 
         def checkpoint() -> None:
-            if stop.is_set():
+            if stop.is_set() or cancel.cancelled:
                 raise asyncio.CancelledError
             if time.monotonic() >= deadline:
                 raise TimeoutError("snapshot capture deadline exceeded")
 
         def read_paths(partition: list[str]) -> dict[str, SnapshotEntry]:
             result = {}
+            dir_cache: dict[str, str] = {}
             try:
                 for path in partition:
                     checkpoint()
-                    exists, sha256, size = self._read_content(path, checkpoint, reserve)
+                    exists, sha256, size = self._read_content(
+                        path, checkpoint, reserve, dir_cache=dir_cache
+                    )
                     result[path] = SnapshotEntry(path, exists, size, sha256, modes.get(path))
                 return result
             except BaseException:
@@ -274,8 +287,19 @@ class Snapshotter:
             await cancel.wait()
             stop.set()
 
-        workers = [asyncio.create_task(asyncio.to_thread(read_paths, paths[index::_CONTENT_WORKERS]))
-                   for index in range(min(_CONTENT_WORKERS, len(paths)))]
+        # 按排序后的连续切片分派，保持同目录局部性以复用单轮祖先目录 lstat；两轮各自重建缓存。
+        worker_count = min(_CONTENT_WORKERS, len(paths))
+        base, extra = divmod(len(paths), worker_count)
+        partitions: list[list[str]] = []
+        offset = 0
+        for index in range(worker_count):
+            size = base + (1 if index < extra else 0)
+            partitions.append(paths[offset : offset + size])
+            offset += size
+        workers = [
+            asyncio.create_task(asyncio.to_thread(read_paths, partition))
+            for partition in partitions
+        ]
         completed = asyncio.gather(*workers, return_exceptions=True)
         cancellation = asyncio.create_task(watch_cancel())
         try:
@@ -318,7 +342,11 @@ class Snapshotter:
             raise _CaptureError("inventory", f"file inventory failed: {exc}") from exc
 
     def _read_content(
-        self, path: str, checkpoint: Callable[[], None], reserve: Callable[[int], None]
+        self,
+        path: str,
+        checkpoint: Callable[[], None],
+        reserve: Callable[[int], None],
+        dir_cache: dict[str, str] | None = None,
     ) -> tuple[bool, str | None, int | None]:
         """读取一个账本路径; 返回 (exists, sha256, size_bytes).
 
@@ -327,16 +355,39 @@ class Snapshotter:
         """
         target = str(self.workspace.root)
         parts = path.split("/")
+        last = len(parts) - 1
+        before = None
         for index, part in enumerate(parts):
             target = target + os.sep + part
+            if dir_cache is not None and index < last:
+                cached = dir_cache.get(target)
+                if cached is None:
+                    info = self._lstat(target, path)
+                    if info is None:
+                        cached = "missing"
+                    elif _is_reparse(info):
+                        cached = "reparse"
+                    elif not stat.S_ISDIR(info.st_mode):
+                        cached = "not_dir"
+                    else:
+                        cached = "dir"
+                    dir_cache[target] = cached
+                if cached == "missing":
+                    return False, None, None
+                if cached == "reparse":
+                    raise _CaptureError("reparse", f"reparse point in the scope: {path}")
+                if cached == "not_dir":
+                    raise _CaptureError("unreadable", f"scope ancestor is not a directory: {path}")
+                continue
             info = self._lstat(target, path)
             if info is None:
                 return False, None, None
             if _is_reparse(info):
                 raise _CaptureError("reparse", f"reparse point in the scope: {path}")
-            if index < len(parts) - 1 and not stat.S_ISDIR(info.st_mode):
+            if index < last and not stat.S_ISDIR(info.st_mode):
                 raise _CaptureError("unreadable", f"scope ancestor is not a directory: {path}")
-        before = info
+            before = info
+        assert before is not None
         if not stat.S_ISREG(before.st_mode):
             raise _CaptureError("unreadable", f"scope path is not a regular file: {path}")
         if before.st_size > self.max_file_bytes:
@@ -349,7 +400,7 @@ class Snapshotter:
         read_bytes = 0
         growth = 0
         try:
-            with open(target, "rb") as handle:
+            with open(target, "rb", buffering=0) as handle:
                 while True:
                     checkpoint()
                     chunk = handle.read(READ_CHUNK_BYTES)

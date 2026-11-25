@@ -12,10 +12,12 @@ import json
 import os
 import re
 import stat
+import threading
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeVar
 
 import regex as regex_engine
 
@@ -41,6 +43,17 @@ GREP_MAX_LIMIT = 500
 GREP_MAX_CONTEXT = 8
 NO_MATCHES_TEXT = "No matches found in the searched files."
 _TRUNCATED_NOTE = "[results truncated; narrow path, include or pattern and query again]"
+_WHOLE_TEXT_UNSAFE = (
+    "^", "$", "(?", "(*", "*+", "++", "?+", "}+",
+    r"\A", r"\Z", r"\z", r"\G", r"\b", r"\B", r"\m", r"\M", r"\y", r"\Y",
+)
+# 整文本预筛单次上限：防止跨行回溯制造假超时或拖慢取消排空，超时即回退逐行匹配。
+_PRECHECK_TIMEOUT_S = 0.05
+
+
+def _can_whole_text_precheck(pattern: str) -> bool:
+    """不含行首尾/边界/占有量词/回溯控制动词/内联修饰符的正则可先整文本预筛，零假阴性."""
+    return not any(token in pattern for token in _WHOLE_TEXT_UNSAFE)
 
 
 class SearchError(Exception):
@@ -189,13 +202,20 @@ def clipped(text: str, max_bytes: int) -> str:
     return data[:max_bytes].decode("utf-8", "ignore")
 
 
-def _lstat(path: Path):
+_T = TypeVar("_T")
+
+
+def _lstat_str(path: str) -> os.stat_result | None:
     try:
-        return path.lstat()
+        return os.lstat(path)
     except FileNotFoundError:
         return None
     except OSError as exc:
         raise SearchError("path_unreadable", f"cannot inspect {path}: {exc}") from exc
+
+
+def _lstat(path: Path):
+    return _lstat_str(str(path))
 
 
 def first_reparse(root: Path, relative: str, *, prefix: str = "") -> str | None:
@@ -213,27 +233,176 @@ def first_reparse(root: Path, relative: str, *, prefix: str = "") -> str | None:
     return None
 
 
+def _classify_candidate_cached(
+    root_str: str,
+    relative: str,
+    dir_cache: dict[str, str] | None,
+) -> tuple[str, os.stat_result | None]:
+    """可读性判定并附带常规文件 leaf lstat; 同查询内复用祖先目录状态."""
+    current = root_str
+    parts = relative.split("/")
+    last = len(parts) - 1
+    for index, part in enumerate(parts):
+        current = current + os.sep + part
+        if index < last:
+            if dir_cache is not None:
+                status = dir_cache.get(current)
+                if status is None:
+                    info = _lstat_str(current)
+                    if info is None:
+                        status = "missing"
+                    elif is_reparse(info):
+                        status = "reparse"
+                    elif not stat.S_ISDIR(info.st_mode):
+                        status = "not_regular"
+                    else:
+                        status = "dir"
+                    dir_cache[current] = status
+                if status != "dir":
+                    return status, None
+                continue
+            info = _lstat_str(current)
+            if info is None:
+                return "missing", None
+            if is_reparse(info):
+                return "reparse", None
+            if not stat.S_ISDIR(info.st_mode):
+                return "not_regular", None
+            continue
+        info = _lstat_str(current)
+        if info is None:
+            return "missing", None
+        if is_reparse(info):
+            return "reparse", None
+        if stat.S_ISREG(info.st_mode):
+            return "ok", info
+        return "not_regular", None
+    return "not_regular", None
+
+
 def classify_candidate(root: Path, relative: str) -> str:
     """可读性判定: 'ok' / 'reparse' / 'missing' / 'not_regular'."""
-    current = root
-    parts = relative.split("/")
-    for index, part in enumerate(parts, 1):
-        current = current / part
-        info = _lstat(current)
-        if info is None:
-            return "missing"
-        if is_reparse(info):
-            return "reparse"
-        if index < len(parts) and not stat.S_ISDIR(info.st_mode):
-            return "not_regular"
-    try:
-        return "ok" if stat.S_ISREG(current.lstat().st_mode) else "not_regular"
-    except OSError as exc:
-        raise SearchError("path_unreadable", f"cannot inspect {relative!r}: {exc}") from exc
+    verdict, _ = _classify_candidate_cached(str(root), relative, None)
+    return verdict
 
 
 class FileTooLarge(Exception):
     """读取途中确认超过单文件字节上限 (预 stat 之后文件仍可能增长)."""
+
+
+def _thread_checkpoint(cancel: CancelToken, stop: threading.Event, deadline: float) -> None:
+    if stop.is_set() or cancel.cancelled:
+        raise asyncio.CancelledError
+    if time.monotonic() >= deadline:
+        raise SearchError("timeout", "search query deadline exceeded")
+
+
+def _read_text_file_chunked_sync(
+    path: Path,
+    *,
+    cancel: CancelToken,
+    stop: threading.Event,
+    deadline: float,
+    max_bytes: int = MAX_FILE_BYTES,
+) -> str | None:
+    """工作线程内分块读取并校验 UTF-8/NUL; 实际读取不超过 max_bytes+1 字节."""
+    try:
+        with open(path, "rb", buffering=0) as handle:
+            _thread_checkpoint(cancel, stop, deadline)
+            first = handle.read(min(READ_CHUNK_BYTES, max_bytes + 1))
+            if not first:
+                return ""
+            total = len(first)
+            if total > max_bytes:
+                raise FileTooLarge(f"{path} exceeds {max_bytes} bytes while reading")
+            if first.startswith(codecs.BOM_UTF8):
+                first = first[len(codecs.BOM_UTF8) :]
+            if b"\x00" in first:
+                return None
+            # 绝大多数源码文件一次读完，再探一次 EOF 即可直接 C 级 UTF-8 解码。
+            _thread_checkpoint(cancel, stop, deadline)
+            second = handle.read(min(READ_CHUNK_BYTES, max_bytes + 1 - total))
+            if not second:
+                return first.decode("utf-8")
+            total += len(second)
+            if total > max_bytes:
+                raise FileTooLarge(f"{path} exceeds {max_bytes} bytes while reading")
+            if b"\x00" in second:
+                return None
+            decoder = codecs.getincrementaldecoder("utf-8")()
+            chunks = [decoder.decode(first), decoder.decode(second)]
+            while True:
+                _thread_checkpoint(cancel, stop, deadline)
+                chunk = handle.read(min(READ_CHUNK_BYTES, max_bytes + 1 - total))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise FileTooLarge(f"{path} exceeds {max_bytes} bytes while reading")
+                if b"\x00" in chunk:
+                    return None
+                chunks.append(decoder.decode(chunk))
+            chunks.append(decoder.decode(b"", True))
+    except UnicodeDecodeError:
+        return None
+    return "".join(chunks)
+
+
+def _match_regex_lines_sync(
+    lines: list[str],
+    expression,
+    *,
+    cancel: CancelToken,
+    stop: threading.Event | None,
+    deadline: float,
+) -> list[int]:
+    hits: list[int] = []
+    search = expression.search
+    monotonic = time.monotonic
+    stop_is_set = stop.is_set if stop is not None else None
+    for number, line in enumerate(lines, 1):
+        if (stop_is_set is not None and stop_is_set()) or cancel.cancelled:
+            raise asyncio.CancelledError
+        remaining = deadline - monotonic()
+        if remaining <= 0.0:
+            raise SearchError("timeout", "search query deadline exceeded")
+        try:
+            if search(line, timeout=remaining) is not None:
+                hits.append(number)
+        except TimeoutError as exc:
+            raise SearchError("timeout", "search query deadline exceeded") from exc
+    return hits
+
+
+async def _run_in_thread(
+    func: Callable[[threading.Event], _T],
+    cancel: CancelToken,
+) -> _T:
+    """在有归属 worker 线程中执行阻塞扫描; 取消/异常时等线程退出再返回."""
+    stop = threading.Event()
+    worker = asyncio.create_task(asyncio.to_thread(func, stop))
+
+    async def watch_cancel() -> None:
+        await cancel.wait()
+        stop.set()
+
+    cancellation = asyncio.create_task(watch_cancel())
+    try:
+        return await asyncio.shield(worker)
+    finally:
+        stop.set()
+        cancellation.cancel()
+        cleanup = asyncio.gather(worker, cancellation, return_exceptions=True)
+        cancelled_during_cleanup = False
+        while True:
+            try:
+                await asyncio.shield(cleanup)
+                break
+            except asyncio.CancelledError:
+                cancelled_during_cleanup = True
+                continue
+        if cancelled_during_cleanup:
+            raise asyncio.CancelledError
 
 
 async def read_text_file_chunked(
@@ -271,6 +440,9 @@ async def read_text_file_chunked(
     except UnicodeDecodeError:
         return None
     return "".join(chunks)
+
+
+_DEFAULT_READ_TEXT_FILE_CHUNKED = read_text_file_chunked
 
 
 # --- 范围解析 ---
@@ -389,21 +561,31 @@ async def run_glob(
     matchers = parse_glob(pattern)
     record = await _list_inventory(inventory, cancel, started)
     scope = resolve_scope(workspace, record, raw_path)
-    rows: list[str] = []
-    total = 0
-    skipped = {"missing": 0, "reparse": 0, "not_regular": 0}
-    for match_path, relative in scope_files(scope):
-        await _yield_and_check(cancel, started)
-        verdict = classify_candidate(workspace.root, relative)
-        if verdict != "ok":
-            skipped[verdict] = skipped.get(verdict, 0) + 1
-            continue
-        if not glob_matches(matchers, match_path):
-            continue
-        total += 1
-        if total > limit:
-            break
-        rows.append(json.dumps(_display_path(workspace, relative), ensure_ascii=False))
+    # 清单返回后先让出一次 event loop，确保同 loop call_soon 排队的取消在扫描前生效。
+    await _yield_and_check(cancel, started)
+    deadline = started + QUERY_TIMEOUT_S
+
+    def scan_glob(stop: threading.Event) -> tuple[list[str], int, dict[str, int]]:
+        rows: list[str] = []
+        total = 0
+        skipped = {"missing": 0, "reparse": 0, "not_regular": 0}
+        dir_cache: dict[str, str] = {}
+        root_str = str(workspace.root)
+        for match_path, relative in scope_files(scope):
+            _thread_checkpoint(cancel, stop, deadline)
+            verdict, _ = _classify_candidate_cached(root_str, relative, dir_cache)
+            if verdict != "ok":
+                skipped[verdict] = skipped.get(verdict, 0) + 1
+                continue
+            if not glob_matches(matchers, match_path):
+                continue
+            total += 1
+            if total > limit:
+                break
+            rows.append(json.dumps(_display_path(workspace, relative), ensure_ascii=False))
+        return rows, total, skipped
+
+    rows, total, skipped = await _run_in_thread(scan_glob, cancel)
     truncated = total > limit
     _checkpoint(cancel, started)  # 渲染前仍验证截止, 不把超时扫描当完整结果
     header = (
@@ -467,75 +649,166 @@ async def run_grep(
         )
     record = await _list_inventory(inventory, cancel, started)
     scope = resolve_scope(workspace, record, raw_path)
-    skipped = {
-        "missing": 0,
-        "reparse": 0,
-        "not_regular": 0,
-        "too_large": 0,
-        "non_text": 0,
-    }
-    rows: list[str] = []
-    shown = 0
-    truncated = False
-    reason: str | None = None
-    for match_path, relative in scope_files(scope):
-        await _yield_and_check(cancel, started)
-        if not matches_any(include_glob, match_path):
-            continue
-        verdict = classify_candidate(workspace.root, relative)
-        if verdict != "ok":
-            skipped[verdict] = skipped.get(verdict, 0) + 1
-            continue
-        absolute = workspace.root / relative
-        try:
-            if absolute.stat().st_size > MAX_FILE_BYTES:
+    await _yield_and_check(cancel, started)
+    deadline = started + QUERY_TIMEOUT_S
+    max_file_bytes = MAX_FILE_BYTES
+    precheck_whole_text = expression is not None and _can_whole_text_precheck(needle)
+    if read_text_file_chunked is _DEFAULT_READ_TEXT_FILE_CHUNKED:
+        def scan_grep(
+            stop: threading.Event,
+        ) -> tuple[list[str], int, bool, str | None, dict[str, int]]:
+            skipped = {
+                "missing": 0,
+                "reparse": 0,
+                "not_regular": 0,
+                "too_large": 0,
+                "non_text": 0,
+            }
+            rows: list[str] = []
+            shown = 0
+            truncated = False
+            reason: str | None = None
+            dir_cache: dict[str, str] = {}
+            root_str = str(workspace.root)
+            use_precheck = precheck_whole_text
+            for match_path, relative in scope_files(scope):
+                _thread_checkpoint(cancel, stop, deadline)
+                if not matches_any(include_glob, match_path):
+                    continue
+                verdict, leaf_info = _classify_candidate_cached(root_str, relative, dir_cache)
+                if verdict != "ok" or leaf_info is None:
+                    skipped[verdict] = skipped.get(verdict, 0) + 1
+                    continue
+                if leaf_info.st_size > max_file_bytes:
+                    skipped["too_large"] += 1
+                    continue
+                absolute = workspace.root / relative
+                try:
+                    text = _read_text_file_chunked_sync(
+                        absolute,
+                        cancel=cancel,
+                        stop=stop,
+                        deadline=deadline,
+                        max_bytes=max_file_bytes,
+                    )
+                except FileTooLarge:
+                    # 预 stat 之后文件增长: 事实上限以实际读取字节为准
+                    skipped["too_large"] += 1
+                    continue
+                except OSError as exc:
+                    raise SearchError("path_unreadable", f"cannot read {relative!r}: {exc}") from exc
+                if text is None:
+                    skipped["non_text"] += 1
+                    continue
+                if expression is None:
+                    hits = _match_lines(text, needle, ignore_case)
+                    lines = text.splitlines() if hits else []
+                else:
+                    if use_precheck:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0.0:
+                            raise SearchError("timeout", "search query deadline exceeded")
+                        try:
+                            if expression.search(text, timeout=min(rem, _PRECHECK_TIMEOUT_S)) is None:
+                                continue
+                        except TimeoutError:
+                            # 跨行回溯可能远慢于逐行匹配：禁用本次查询后续预筛并回退逐行。
+                            _thread_checkpoint(cancel, stop, deadline)
+                            use_precheck = False
+                    lines = text.splitlines()
+                    hits = _match_regex_lines_sync(
+                        lines, expression, cancel=cancel, stop=stop, deadline=deadline
+                    )
+                if not hits:
+                    continue
+                remaining = limit - shown
+                for block in _group_hits(relative, lines, hits, context):
+                    if remaining <= 0:
+                        truncated = True
+                        reason = reason or "limit"
+                        break
+                    matched_before = len(block.matched)
+                    block, taken = _cap_block(block, remaining, context)
+                    rows.append(_render_block(workspace, block))
+                    shown += taken
+                    remaining -= taken
+                    if taken < matched_before:
+                        # 单块内被裁掉的命中同样是省略: 不得在最后一个块上静默报 complete
+                        truncated = True
+                        reason = reason or "limit"
+                        break
+                if truncated:
+                    break
+            return rows, shown, truncated, reason, skipped
+
+        rows, shown, truncated, reason, skipped = await _run_in_thread(scan_grep, cancel)
+    else:
+        # 兼容外部/测试替换 read_text_file_chunked 的异步路径。
+        skipped = {
+            "missing": 0,
+            "reparse": 0,
+            "not_regular": 0,
+            "too_large": 0,
+            "non_text": 0,
+        }
+        rows = []
+        shown = 0
+        truncated = False
+        reason = None
+        dir_cache: dict[str, str] = {}
+        root_str = str(workspace.root)
+        for match_path, relative in scope_files(scope):
+            await _yield_and_check(cancel, started)
+            if not matches_any(include_glob, match_path):
+                continue
+            verdict, leaf_info = _classify_candidate_cached(root_str, relative, dir_cache)
+            if verdict != "ok" or leaf_info is None:
+                skipped[verdict] = skipped.get(verdict, 0) + 1
+                continue
+            if leaf_info.st_size > max_file_bytes:
                 skipped["too_large"] += 1
                 continue
-        except OSError as exc:
-            raise SearchError("path_unreadable", f"cannot stat {relative!r}: {exc}") from exc
-        try:
-            text = await read_text_file_chunked(absolute, cancel=cancel, started=started)
-        except FileTooLarge:
-            # 预 stat 之后文件增长: 事实上限以实际读取字节为准
-            skipped["too_large"] += 1
-            continue
-        except OSError as exc:
-            raise SearchError("path_unreadable", f"cannot read {relative!r}: {exc}") from exc
-        if text is None:
-            skipped["non_text"] += 1
-            continue
-        if expression is None:
-            hits = _match_lines(text, needle, ignore_case)
-        else:
-            hits = []
-            for number, line in enumerate(text.splitlines(), 1):
-                await _yield_and_check(cancel, started)
-                remaining = max(0.0, QUERY_TIMEOUT_S - (time.monotonic() - started))
-                try:
-                    if expression.search(line, timeout=remaining) is not None:
-                        hits.append(number)
-                except TimeoutError as exc:
-                    raise SearchError("timeout", "search query deadline exceeded") from exc
-        if not hits:
-            continue
-        remaining = limit - shown
-        for block in _group_hits(relative, text.splitlines(), hits, context):
-            if remaining <= 0:
-                truncated = True
-                reason = reason or "limit"
+            absolute = workspace.root / relative
+            try:
+                text = await read_text_file_chunked(absolute, cancel=cancel, started=started)
+            except FileTooLarge:
+                skipped["too_large"] += 1
+                continue
+            except OSError as exc:
+                raise SearchError("path_unreadable", f"cannot read {relative!r}: {exc}") from exc
+            if text is None:
+                skipped["non_text"] += 1
+                continue
+            if expression is None:
+                hits = _match_lines(text, needle, ignore_case)
+                lines = text.splitlines() if hits else []
+            else:
+                lines = text.splitlines()
+                hits = await _run_in_thread(
+                    lambda stop, _lines=lines: _match_regex_lines_sync(
+                        _lines, expression, cancel=cancel, stop=stop, deadline=deadline
+                    ),
+                    cancel,
+                )
+            if not hits:
+                continue
+            remaining = limit - shown
+            for block in _group_hits(relative, lines, hits, context):
+                if remaining <= 0:
+                    truncated = True
+                    reason = reason or "limit"
+                    break
+                matched_before = len(block.matched)
+                block, taken = _cap_block(block, remaining, context)
+                rows.append(_render_block(workspace, block))
+                shown += taken
+                remaining -= taken
+                if taken < matched_before:
+                    truncated = True
+                    reason = reason or "limit"
+                    break
+            if truncated:
                 break
-            matched_before = len(block.matched)
-            block, taken = _cap_block(block, remaining, context)
-            rows.append(_render_block(workspace, block))
-            shown += taken
-            remaining -= taken
-            if taken < matched_before:
-                # 单块内被裁掉的命中同样是省略: 不得在最后一个块上静默报 complete
-                truncated = True
-                reason = reason or "limit"
-                break
-        if truncated:
-            break
     _checkpoint(cancel, started)  # 渲染前仍验证截止, 不把超时扫描当完整结果
     header = (
         f"[grep pattern={_json(pattern)} path={_json(raw_path)} include={_json(include)} "
@@ -573,71 +846,137 @@ async def _run_grep_artifact(
     cancel: CancelToken,
     started: float,
 ) -> tuple[Rendered, dict[str, int]]:
-    skipped = {
-        "missing": 0,
-        "reparse": 0,
-        "not_regular": 0,
-        "too_large": 0,
-        "non_text": 0,
-    }
-    rows: list[str] = []
-    shown = 0
-    truncated = False
-    reason: str | None = None
     display_path = str(artifact)
     await _yield_and_check(cancel, started)
-    if matches_any(include_glob, artifact.name):
-        try:
-            size = artifact.stat().st_size
-        except OSError as exc:
-            raise SearchError("path_unreadable", f"cannot stat {artifact}: {exc}") from exc
-        if size > ARTIFACT_MAX_FILE_BYTES:
-            skipped["too_large"] += 1
-            truncated = True
-            reason = "too_large"
-        else:
+    deadline = started + QUERY_TIMEOUT_S
+    max_bytes = ARTIFACT_MAX_FILE_BYTES
+    if read_text_file_chunked is _DEFAULT_READ_TEXT_FILE_CHUNKED:
+        def scan_artifact(
+            stop: threading.Event,
+        ) -> tuple[list[str], int, bool, str | None, dict[str, int]]:
+            skipped = {
+                "missing": 0,
+                "reparse": 0,
+                "not_regular": 0,
+                "too_large": 0,
+                "non_text": 0,
+            }
+            rows: list[str] = []
+            shown = 0
+            truncated = False
+            reason: str | None = None
+            _thread_checkpoint(cancel, stop, deadline)
+            if not matches_any(include_glob, artifact.name):
+                return rows, shown, truncated, reason, skipped
             try:
-                text = await read_text_file_chunked(
-                    artifact, cancel=cancel, started=started, max_bytes=ARTIFACT_MAX_FILE_BYTES
+                size = artifact.stat().st_size
+            except OSError as exc:
+                raise SearchError("path_unreadable", f"cannot stat {artifact}: {exc}") from exc
+            if size > max_bytes:
+                skipped["too_large"] += 1
+                return rows, shown, True, "too_large", skipped
+            try:
+                text = _read_text_file_chunked_sync(
+                    artifact, cancel=cancel, stop=stop, deadline=deadline, max_bytes=max_bytes
                 )
             except FileTooLarge:
                 skipped["too_large"] += 1
-                truncated = True
-                reason = "too_large"
-                text = None
+                return rows, shown, True, "too_large", skipped
             except OSError as exc:
                 raise SearchError("path_unreadable", f"cannot read {artifact}: {exc}") from exc
-            if text is None and skipped["too_large"] == 0:
+            if text is None:
                 skipped["non_text"] += 1
-            elif text is not None:
-                if expression is None:
-                    hits = _match_lines(text, needle, ignore_case)
-                else:
-                    hits = []
-                    for number, line in enumerate(text.splitlines(), 1):
-                        await _yield_and_check(cancel, started)
-                        remaining = max(0.0, QUERY_TIMEOUT_S - (time.monotonic() - started))
-                        try:
-                            if expression.search(line, timeout=remaining) is not None:
-                                hits.append(number)
-                        except TimeoutError as exc:
-                            raise SearchError("timeout", "search query deadline exceeded") from exc
-                if hits:
-                    remaining = limit
-                    for block in _group_hits(display_path, text.splitlines(), hits, context):
-                        if remaining <= 0:
-                            truncated = True
-                            reason = reason or "limit"
-                            break
-                        matched_before = len(block.matched)
-                        block, taken = _cap_block(block, remaining, context)
-                        rows.append(_render_block(workspace, block, display_path=display_path))
-                        shown += taken
-                        remaining -= taken
-                        if taken < matched_before:
-                            truncated = True
-                            reason = reason or "limit"
-                            break
+                return rows, shown, truncated, reason, skipped
+            if expression is None:
+                hits = _match_lines(text, needle, ignore_case)
+                lines = text.splitlines() if hits else []
+            else:
+                lines = text.splitlines()
+                hits = _match_regex_lines_sync(
+                    lines, expression, cancel=cancel, stop=stop, deadline=deadline
+                )
+            if hits:
+                remaining = limit
+                for block in _group_hits(display_path, lines, hits, context):
+                    if remaining <= 0:
+                        truncated = True
+                        reason = reason or "limit"
+                        break
+                    matched_before = len(block.matched)
+                    block, taken = _cap_block(block, remaining, context)
+                    rows.append(_render_block(workspace, block, display_path=display_path))
+                    shown += taken
+                    remaining -= taken
+                    if taken < matched_before:
+                        truncated = True
+                        reason = reason or "limit"
+                        break
+            return rows, shown, truncated, reason, skipped
+
+        rows, shown, truncated, reason, skipped = await _run_in_thread(scan_artifact, cancel)
+    else:
+        skipped = {
+            "missing": 0,
+            "reparse": 0,
+            "not_regular": 0,
+            "too_large": 0,
+            "non_text": 0,
+        }
+        rows = []
+        shown = 0
+        truncated = False
+        reason = None
+        if matches_any(include_glob, artifact.name):
+            try:
+                size = artifact.stat().st_size
+            except OSError as exc:
+                raise SearchError("path_unreadable", f"cannot stat {artifact}: {exc}") from exc
+            if size > max_bytes:
+                skipped["too_large"] += 1
+                truncated = True
+                reason = "too_large"
+            else:
+                try:
+                    text = await read_text_file_chunked(
+                        artifact, cancel=cancel, started=started, max_bytes=max_bytes
+                    )
+                except FileTooLarge:
+                    skipped["too_large"] += 1
+                    truncated = True
+                    reason = "too_large"
+                    text = None
+                except OSError as exc:
+                    raise SearchError("path_unreadable", f"cannot read {artifact}: {exc}") from exc
+                if text is None and skipped["too_large"] == 0:
+                    skipped["non_text"] += 1
+                elif text is not None:
+                    if expression is None:
+                        hits = _match_lines(text, needle, ignore_case)
+                        lines = text.splitlines() if hits else []
+                    else:
+                        lines = text.splitlines()
+                        hits = await _run_in_thread(
+                            lambda stop, _lines=lines: _match_regex_lines_sync(
+                                _lines, expression, cancel=cancel, stop=stop, deadline=deadline
+                            ),
+                            cancel,
+                        )
+                    if hits:
+                        remaining = limit
+                        for block in _group_hits(display_path, lines, hits, context):
+                            if remaining <= 0:
+                                truncated = True
+                                reason = reason or "limit"
+                                break
+                            matched_before = len(block.matched)
+                            block, taken = _cap_block(block, remaining, context)
+                            rows.append(_render_block(workspace, block, display_path=display_path))
+                            shown += taken
+                            remaining -= taken
+                            if taken < matched_before:
+                                truncated = True
+                                reason = reason or "limit"
+                                break
     _checkpoint(cancel, started)
     header = (
         f"[grep pattern={_json(pattern)} path={_json(raw_path)} include={_json(include)} "
@@ -719,6 +1058,8 @@ def _prepare_needle(pattern: str, ignore_case: bool) -> str:
 def _match_lines(text: str, needle: str, ignore_case: bool) -> list[int]:
     """行号与 read 同口径: BOM 剥离后的 splitlines, 从 1 开始."""
     haystack = text.casefold() if ignore_case else text
+    if needle not in haystack:
+        return []
     return [number for number, line in enumerate(haystack.splitlines(), 1) if needle in line]
 
 

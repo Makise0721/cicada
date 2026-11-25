@@ -743,3 +743,151 @@ async def test_search_stops_on_cancellation(repo, stop):
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, timeout=5)
+
+
+@pytest.mark.parametrize("stop_mode", ["token", "task"])
+async def test_grep_runs_off_event_loop_and_drains_worker_on_cancel(repo, monkeypatch, stop_mode):
+    """grep 扫描在 worker 线程执行不阻塞事件循环，取消后等线程退出并关闭文件句柄."""
+    import threading
+
+    workspace, inventory = repo
+    entered = threading.Event()
+    release = threading.Event()
+    handles = []
+    real_open = open
+
+    def blocking_open(path, *args, **kwargs):
+        handle = real_open(path, *args, **kwargs)
+        handles.append(handle)
+        entered.set()
+        if not release.wait(5):
+            handle.close()
+            raise TimeoutError("test did not release grep worker")
+        return handle
+
+    monkeypatch.setattr(search_module, "open", blocking_open, raising=False)
+    token = CancelToken()
+    task = asyncio.create_task(
+        run_grep(
+            workspace, inventory, pattern="needle", raw_path="src/alpha.py", include="**/*",
+            ignore_case=False, context=0, limit=100, cancel=token,
+        )
+    )
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        # 事件循环未被 grep 阻塞：并发协程可立即推进。
+        ticked = False
+
+        async def tick():
+            nonlocal ticked
+            await asyncio.sleep(0)
+            ticked = True
+
+        await tick()
+        assert ticked is True
+        if stop_mode == "token":
+            token.cancel()
+        else:
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()  # drain 期间二次取消仍必须等待线程真实退出与句柄关闭
+        await asyncio.sleep(0)
+        assert not task.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert handles and all(handle.closed for handle in handles)
+
+
+async def test_grep_dir_cache_counts_all_reparse_and_missing_siblings(repo):
+    """同查询祖先目录缓存不得漏计同一 junction 或已删目录下的兄弟文件."""
+    workspace, inventory = repo
+    gone = workspace.root / "gone"
+    gone.mkdir()
+    (gone / "one.py").write_text("needle\n", encoding="utf-8")
+    (gone / "two.py").write_text("needle\n", encoding="utf-8")
+    git(workspace.root, "add", "gone")
+    (gone / "one.py").unlink()
+    (gone / "two.py").unlink()
+    gone.rmdir()
+    _link, outside = _make_junction(workspace, "jump_multi")
+    (outside / "leak2.py").write_text("needle leaked 2\n", encoding="utf-8")
+    git(workspace.root, "add", "-f", "jump_multi/leak.py", "jump_multi/leak2.py")
+    rendered, skipped = await run_grep(
+        workspace, inventory, pattern="needle", raw_path=".", include="**/*",
+        ignore_case=False, context=0, limit=100, cancel=CancelToken(),
+    )
+    assert "leak" not in rendered.content
+    assert skipped["missing"] == 2
+    assert skipped["reparse"] == 2
+
+
+async def test_grep_precheck_handles_backtracking_verbs_and_cross_line_backtracking(repo, monkeypatch):
+    """整文本预筛不得对 PCRE 回溯动词产生假阴性，也不得因跨行回溯制造假超时."""
+    workspace, inventory = repo
+    (workspace.root / "verbs.txt").write_text("foo\nbar\n", encoding="utf-8")
+    # 末尾 '!' 阻断整文本跨行贪婪直通，迫使预筛触发 50ms 回溯超时并回退逐行命中第 42 行。
+    (workspace.root / "cross.txt").write_text(("aaaaaaaaaa\n" * 40) + "!\nmatch1\n", encoding="utf-8")
+    git(workspace.root, "add", "verbs.txt", "cross.txt")
+
+    verb_res, _ = await run_grep(
+        workspace, inventory, pattern=r"foo\s(*PRUNE)(*FAIL)|foo", raw_path="verbs.txt",
+        include="**/*", ignore_case=False, context=0, limit=10, cancel=CancelToken(), regex=True,
+    )
+    assert verb_res.shown == 1
+    assert '"line": 1' in verb_res.content
+
+    monkeypatch.setattr(search_module, "QUERY_TIMEOUT_S", 1.5)
+    cross_res, _ = await run_grep(
+        workspace, inventory, pattern=r"([a-z\s]+)+[0-9]", raw_path="cross.txt",
+        include="**/*", ignore_case=False, context=0, limit=10, cancel=CancelToken(), regex=True,
+    )
+    assert cross_res.shown == 1
+    assert '"line": 42' in cross_res.content
+
+
+async def test_grep_multiline_regex_enforces_deadline_per_line(repo, monkeypatch):
+    """逐行正则必须在每行重算剩余预算，不得沿用过期预算把超时放大数十倍."""
+    workspace, inventory = repo
+    (workspace.root / "slow_many.txt").write_text(
+        ("a" * 23 + "!\n") * 32, encoding="utf-8"
+    )
+    git(workspace.root, "add", "slow_many.txt")
+    # 预先取好真实清单，避免 git 子进程耗时抢占短预算，确保超时发生在逐行正则匹配内。
+    prelisted = await inventory.list_files(CancelToken())
+
+    class _PrelistedInventory:
+        async def list_files(self, cancel):
+            return prelisted
+
+    monkeypatch.setattr(search_module, "QUERY_TIMEOUT_S", 0.12)
+    started = time.monotonic()
+    with pytest.raises(SearchError) as caught:
+        await run_grep(
+            workspace, _PrelistedInventory(), pattern=r"^([a-z]|aa)+[0-9]", raw_path="slow_many.txt",
+            include="**/*", ignore_case=False, context=0, limit=10, cancel=CancelToken(), regex=True,
+        )
+    elapsed = time.monotonic() - started
+    assert caught.value.kind == "timeout"
+    assert elapsed < 0.6
+
+
+async def test_grep_worker_reader_handles_multichunk_utf8_and_file_size_limit(repo, monkeypatch):
+    """工作线程读取器正确处理跨 64 KiB 块的多字节 UTF-8 字符及单文件上限."""
+    workspace, inventory = repo
+    # 让 3 字节中文字符横跨 65536 字节块边界。
+    payload = ("a" * (search_module.READ_CHUNK_BYTES - 1) + "中\nneedle-after-boundary\n").encode("utf-8")
+    (workspace.root / "split_utf8.txt").write_bytes(payload)
+    limit_bytes = len(payload)
+    (workspace.root / "over_limit.txt").write_bytes(payload + b"x")
+    git(workspace.root, "add", "split_utf8.txt", "over_limit.txt")
+    monkeypatch.setattr(search_module, "MAX_FILE_BYTES", limit_bytes)
+
+    rendered, skipped = await run_grep(
+        workspace, inventory, pattern="needle-after-boundary", raw_path=".",
+        include="*.txt", ignore_case=False, context=0, limit=10, cancel=CancelToken(), regex=True,
+    )
+    assert rendered.shown == 1
+    assert "split_utf8.txt" in rendered.content
+    assert skipped["too_large"] == 1

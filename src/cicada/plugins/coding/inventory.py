@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import stat
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -23,8 +24,8 @@ DEFAULT_EXCLUSIONS = (
 MAX_GIT_OUTPUT_BYTES = 2 * 1024 * 1024
 MAX_PATHS = 10_000
 QUERY_TIMEOUT_S = 10.0
-# 清单逐条路径都要逐段 lstat: 让出控制权的时间间隔 (单次连续占用 ≈ 它 + 一条路径)。
-YIELD_AFTER_S = 0.01
+_INSPECT_WORKERS = 8
+_INSPECT_MIN_PER_WORKER = 64
 
 _STAGING_PREFIX = ".cicada-mutation-"
 
@@ -140,9 +141,31 @@ class GitInventory:
         if git_root != root:
             raise InventoryError("root_mismatch", f"workspace must be the Git worktree root: {git_root}",
                                  output_bytes=len(root_bytes))
-        tracked = await self._git(("ls-files", "--cached", "--stage", "-z"), cancel, remaining)
-        remaining -= len(tracked)
-        untracked = await self._git(("ls-files", "--others", "--exclude-standard", "-z"), cancel, remaining)
+        tracked_task = asyncio.create_task(
+            self._git(("ls-files", "--cached", "--stage", "-z"), cancel, remaining)
+        )
+        untracked_task = asyncio.create_task(
+            self._git(("ls-files", "--others", "--exclude-standard", "-z"), cancel, remaining)
+        )
+        try:
+            tracked, untracked = await asyncio.gather(tracked_task, untracked_task)
+        except BaseException:
+            for task in (tracked_task, untracked_task):
+                if not task.done():
+                    task.cancel()
+            drain = asyncio.gather(tracked_task, untracked_task, return_exceptions=True)
+            cancelled_during_drain = False
+            while True:
+                try:
+                    await asyncio.shield(drain)
+                    break
+                except asyncio.CancelledError:
+                    cancelled_during_drain = True
+            if cancelled_during_drain:
+                raise asyncio.CancelledError
+            raise
+        if len(tracked) + len(untracked) > remaining:
+            raise InventoryError("output_limit", f"Git stdout exceeds {self.max_output_bytes} bytes")
         modes: dict[str, set[str]] = {}
         nested_repos: set[str] = set()
         aliases: dict[str, str] = {}
@@ -180,32 +203,117 @@ class GitInventory:
                     modes[path].add(mode)
                 if len(modes) > self.max_paths:
                     raise InventoryError("path_limit", f"Git inventory exceeds {self.max_paths} paths")
-        entries: list[InventoryEntry] = []
+        candidates: list[tuple[str, list[str], tuple[str, ...], bool]] = []
         excluded = 0
-        yielded_at = time.monotonic()
         for path in sorted(modes, key=lambda p: (p.casefold(), p)):
-            if time.monotonic() - yielded_at >= YIELD_AFTER_S:
-                # 每条路径都要逐段 lstat, 单条开销随文件系统/杀毒扫描而变; 按**时间**让出,
-                # 单次连续占用 ≈ YIELD_AFTER_S + 一条路径, 不随机器快慢漂移。
-                await asyncio.sleep(0)
-                yielded_at = time.monotonic()
-            self._checkpoint(cancel, deadline)
             parts = path.split("/")
+            path_modes = modes[path]
             if any(p.casefold() in DEFAULT_EXCLUSIONS for p in parts[:-1]):
                 excluded += 1
                 continue
-            if not modes[path] and any(is_internal_staging_part(p) for p in parts[:-1]):
+            if not path_modes and any(is_internal_staging_part(p) for p in parts[:-1]):
                 excluded += 1
                 continue
-            exists, reparse, directory = self._inspect_path(parts)
-            if directory and (parts[-1].casefold() in DEFAULT_EXCLUSIONS
-                              or (not modes[path] and is_internal_staging_part(parts[-1]))):
-                excluded += 1
-                continue
-            entries.append(InventoryEntry(path, tuple(sorted(modes[path])), exists, reparse,
-                                          "160000" in modes[path] or path in nested_repos))
+            candidates.append((
+                path,
+                parts,
+                tuple(sorted(path_modes)),
+                "160000" in path_modes or path in nested_repos,
+            ))
+        self._checkpoint(cancel, deadline)
+        if not candidates:
+            return FileInventory(root, (), excluded)
+        entries, extra_excluded = await self._inspect_candidates(candidates, cancel, deadline)
+        excluded += extra_excluded
         self._checkpoint(cancel, deadline)
         return FileInventory(root, tuple(entries), excluded)
+
+    async def _inspect_candidates(
+        self,
+        candidates: list[tuple[str, list[str], tuple[str, ...], bool]],
+        cancel: CancelToken,
+        deadline: float,
+    ) -> tuple[list[InventoryEntry], int]:
+        """按排序连续切片在有归属 worker 线程中执行逐段 lstat，同切片复用祖先目录状态."""
+        worker_count = min(
+            _INSPECT_WORKERS,
+            max(1, (len(candidates) + _INSPECT_MIN_PER_WORKER - 1) // _INSPECT_MIN_PER_WORKER),
+        )
+        base, extra = divmod(len(candidates), worker_count)
+        partitions: list[list[tuple[str, list[str], tuple[str, ...], bool]]] = []
+        offset = 0
+        for index in range(worker_count):
+            size = base + (1 if index < extra else 0)
+            partitions.append(candidates[offset : offset + size])
+            offset += size
+        stop = threading.Event()
+
+        def inspect_slice(
+            partition: list[tuple[str, list[str], tuple[str, ...], bool]],
+        ) -> tuple[list[InventoryEntry], int]:
+            dir_cache: dict[str, tuple[str, str, bool]] = {}
+            slice_entries: list[InventoryEntry] = []
+            slice_excluded = 0
+            try:
+                for path, parts, path_modes, is_submodule in partition:
+                    if stop.is_set() or cancel.cancelled:
+                        raise asyncio.CancelledError
+                    if time.monotonic() >= deadline:
+                        raise InventoryError("timeout", "Git inventory query deadline exceeded")
+                    exists, reparse, directory = self._inspect_path(parts, dir_cache=dir_cache)
+                    if directory and (
+                        parts[-1].casefold() in DEFAULT_EXCLUSIONS
+                        or (not path_modes and is_internal_staging_part(parts[-1]))
+                    ):
+                        slice_excluded += 1
+                        continue
+                    slice_entries.append(
+                        InventoryEntry(path, path_modes, exists, reparse, is_submodule)
+                    )
+                return slice_entries, slice_excluded
+            except BaseException:
+                stop.set()
+                raise
+
+        async def watch_cancel() -> None:
+            await cancel.wait()
+            stop.set()
+
+        workers = [
+            asyncio.create_task(asyncio.to_thread(inspect_slice, partition))
+            for partition in partitions
+        ]
+        completed = asyncio.gather(*workers, return_exceptions=True)
+        cancellation = asyncio.create_task(watch_cancel())
+        try:
+            results = await asyncio.shield(completed)
+        finally:
+            stop.set()
+            cancellation.cancel()
+            cleanup = asyncio.gather(completed, cancellation, return_exceptions=True)
+            cancelled_during_cleanup = False
+            while True:
+                try:
+                    await asyncio.shield(cleanup)
+                    break
+                except asyncio.CancelledError:
+                    cancelled_during_cleanup = True
+                    continue
+            if cancelled_during_cleanup:
+                raise asyncio.CancelledError
+        cancel.throw_if_cancelled()
+        errors = [result for result in results if isinstance(result, BaseException)]
+        for error in errors:
+            if not isinstance(error, asyncio.CancelledError):
+                raise error
+        if errors:
+            raise errors[0]
+        entries: list[InventoryEntry] = []
+        excluded = 0
+        for slice_entries, slice_excluded in results:
+            entries.extend(slice_entries)
+            excluded += slice_excluded
+        return entries, excluded
 
     @staticmethod
     def _checkpoint(cancel: CancelToken, deadline: float) -> None:
@@ -213,19 +321,62 @@ class GitInventory:
         if time.monotonic() >= deadline:
             raise InventoryError("timeout", "Git inventory query deadline exceeded")
 
-    def _inspect_path(self, parts: list[str]) -> tuple[bool | None, tuple[str, ...], bool]:
+    def _inspect_path(
+        self,
+        parts: list[str],
+        *,
+        dir_cache: dict[str, tuple[str, str, bool]] | None = None,
+    ) -> tuple[bool | None, tuple[str, ...], bool]:
         current = str(self.workspace.root)
+        last = len(parts) - 1
+        directory = False
         for index, part in enumerate(parts):
             current = current + os.sep + part
+            if dir_cache is not None and index < last:
+                cached = dir_cache.get(current)
+                if cached is None:
+                    try:
+                        info = os.lstat(current)
+                    except FileNotFoundError:
+                        cached = ("missing", "", False)
+                    else:
+                        is_dir = stat.S_ISDIR(info.st_mode)
+                        if (
+                            stat.S_ISLNK(info.st_mode)
+                            or getattr(info, "st_file_attributes", 0)
+                            & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                        ):
+                            cached = ("reparse", "/".join(parts[: index + 1]), is_dir)
+                        elif not is_dir:
+                            cached = ("not_dir", current, False)
+                        else:
+                            cached = ("dir", "", True)
+                    dir_cache[current] = cached
+                kind, detail, is_dir = cached
+                if kind == "missing":
+                    return False, (), False
+                if kind == "reparse":
+                    return None, (detail,), is_dir
+                if kind == "not_dir":
+                    raise InventoryError(
+                        "path_unreadable", f"inventory ancestor is not a directory: {detail}"
+                    )
+                directory = True
+                continue
             try:
                 info = os.lstat(current)
             except FileNotFoundError:
                 return False, (), False
             directory = stat.S_ISDIR(info.st_mode)
-            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-                return (True if index == len(parts) - 1 else None), ("/".join(parts[:index + 1]),), directory
-            if index < len(parts) - 1 and not directory:
-                raise InventoryError("path_unreadable", f"inventory ancestor is not a directory: {current}")
+            if (
+                stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            ):
+                return (True if index == last else None), ("/".join(parts[: index + 1]),), directory
+            if index < last and not directory:
+                raise InventoryError(
+                    "path_unreadable", f"inventory ancestor is not a directory: {current}"
+                )
         return True, (), directory
 
     async def _git(self, arguments: tuple[str, ...], cancel: CancelToken, budget: int) -> bytes:
