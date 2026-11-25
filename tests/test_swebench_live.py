@@ -975,3 +975,80 @@ def test_ambiguous_correlation_seal_is_recorded_in_diagnostics(failure):
     if failure is not None:
         expected["decision_error"] = "ConnectionError"
     assert diagnostics["streams"] == [expected]
+
+
+@pytest.mark.parametrize("export_error", ["scope", "runtime"])
+async def test_batch_run_task_preserves_metering_on_patch_scope_violation_and_exceptions(
+    tmp_path, monkeypatch, export_error,
+):
+    from cicada.core.ports import ModelMetrics, StreamDone
+    from tests.support import swebench_batch as batch
+    from tests.support import swebench_bridge as bridge
+
+    calibration = tmp_path / "calibration"
+    (calibration / "public/qutebrowser").mkdir(parents=True)
+    (calibration / "public/qutebrowser/instruction.md").write_text("fix bug", encoding="utf-8")
+    (calibration / "private/qutebrowser/tests").mkdir(parents=True)
+    (calibration / "private/qutebrowser/tests/config.json").write_text(
+        json.dumps({"FAIL_TO_PASS": ["t::f"], "PASS_TO_PASS": ["t::p"]}), encoding="utf-8")
+    (calibration / "private/qutebrowser/solution").mkdir(parents=True)
+    (calibration / "private/qutebrowser/solution/gold_patch.diff").write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(batch.isolation, "seal_private", lambda p: {})
+    monkeypatch.setattr(batch.isolation, "allow_low_write", lambda p: None)
+    monkeypatch.setattr(batch.isolation, "isolation_problems", lambda p, prot: [])
+    monkeypatch.setattr(batch.preview, "build_workspace",
+                        lambda src, commit, dst, *a, **kw: dst.mkdir(parents=True, exist_ok=True))
+    monkeypatch.setattr(batch.lifecycle, "learned_solution",
+                        lambda *a, **kw: {"qutebrowser/a.py": "x = 1\n"})
+    monkeypatch.setattr(batch.subprocess, "check_output",
+                        lambda *a, **kw: "1\t0\tqutebrowser/a.py\n")
+
+    async def fake_supervise(config, config_path, broker, deadline):
+        body = json.dumps({"model": batch.MODEL["model"], "stream": True,
+                           "stream_options": {"include_usage": True},
+                           "max_tokens": batch.MODEL["max_tokens"],
+                           "thinking": {"type": "disabled"}, "messages": []}).encode()
+        _, headers, _ = await broker.dispatch("/model", body)
+        broker.gate.confirm(headers["X-Call-Id"],
+                            StreamDone("stop", metrics=ModelMetrics(100, 10)))
+        return {"os_exit_code": 0, "os_exit_confirmed": True, "closed_ok": True,
+                "exit_code": 1, "finalization_state": "completed", "timed_out": False,
+                "delivery": {"can_deliver": False, "model_stopped": True, "blocking_reasons": []}}
+
+    def broken_export(workspace, task, temp):
+        if export_error == "scope":
+            raise bridge.PatchScopeError(["tests/tmp_debug.py"], ["qutebrowser/__pycache__/a.pyc"])
+        raise RuntimeError("unexpected export failure")
+
+    monkeypatch.setattr(batch, "_supervise_child", fake_supervise)
+    monkeypatch.setattr(batch, "export", broken_export)
+    monkeypatch.setattr(batch.bridge.ContainerSupervisor, "cleanup_registered", lambda self: [])
+
+    manifest = {"calibration_root": str(calibration), "check_feedback": "required-tests-v2"}
+    task = {"key": "qutebrowser", "base_commit": "0" * 40, "image_digest": "img@sha256:0",
+            "source_root": "qutebrowser/", "network_mode": "none"}
+    run_dir = tmp_path / f"run-{export_error}"
+    facts = await batch.run_task(manifest, task, run_dir, offline=True, credential=None,
+                                 admission=None, max_calls=24, batch_deadline=time.monotonic() + 30)
+    persisted = json.loads((run_dir / "private/result.json").read_text(encoding="utf-8"))
+    assert persisted == facts
+    assert facts["status"] == "failed"
+    assert facts["token_usage_complete"] is True
+    assert facts["physical_sends"] == 1
+    assert facts["engineering_delivered"] is False
+    if export_error == "scope":
+        assert facts["failure_type"] == "PatchScopeError"
+        assert facts["scope_violation"] == {
+            "offending": ["tests/tmp_debug.py"],
+            "exempted": ["qutebrowser/__pycache__/a.pyc"],
+        }
+        assert facts["official_patch_passed"] is False
+        assert facts["stop_reason"] is None
+        assert facts["sealed_reason"] is None
+        assert facts["network_sealed_reason"] is None
+    else:
+        assert facts["failure_type"] == "RuntimeError"
+        assert facts["stop_reason"] == "attempt-exception"
+        assert facts["sealed_reason"] == "attempt-exception"
+        assert facts["network_sealed_reason"] == "attempt-exception"

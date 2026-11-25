@@ -640,16 +640,22 @@ async def run_task(manifest, task, root, *, offline, credential, admission, max_
         raise
     try:
         facts["child"] = await _supervise_child(config, child_root / "config.json", broker, deadline)
-        final = export(workspace, task, private)
-        current_pass = current_check_passes(grades, final.source_manifest)
-        complete = all(c["state"] == "complete" for c in budget.calls) and bool(budget.calls)
-        child_facts = facts["child"]
-        passed = (child_facts.get("os_exit_code") == 0 and child_facts.get("closed_ok") is True
-                  and child_facts.get("exit_code") == 0 and current_pass and complete
-                  and not broker.stopped and not budget.sealed_reason)
-        facts.update(status="passed" if passed else "failed", patch_sha256=final.sha256,
-                     changed_paths=final.changed_paths, token_usage_complete=complete,
-                     official_patch_passed=current_pass)
+        try:
+            final = export(workspace, task, private)
+        except bridge.PatchScopeError as exc:
+            facts.update(status="failed", failure_type=type(exc).__name__,
+                         scope_violation={"offending": list(exc.offending),
+                                          "exempted": list(exc.exempted)},
+                         official_patch_passed=False)
+        else:
+            current_pass = current_check_passes(grades, final.source_manifest)
+            complete = all(c["state"] == "complete" for c in budget.calls) and bool(budget.calls)
+            child_facts = facts["child"]
+            passed = (child_facts.get("os_exit_code") == 0 and child_facts.get("closed_ok") is True
+                      and child_facts.get("exit_code") == 0 and current_pass and complete
+                      and not broker.stopped and not budget.sealed_reason)
+            facts.update(status="passed" if passed else "failed", patch_sha256=final.sha256,
+                         changed_paths=final.changed_paths, official_patch_passed=current_pass)
     except (Exception, asyncio.CancelledError) as exc:
         broker.stop("attempt-exception")
         facts["failure_type"] = type(exc).__name__
@@ -662,8 +668,10 @@ async def run_task(manifest, task, root, *, offline, credential, admission, max_
             await inner.aclose()
         except Exception as exc:
             facts.update(status="close-unconfirmed", transport_close_error=type(exc).__name__)
+        complete = all(c["state"] == "complete" for c in budget.calls) and bool(budget.calls)
         facts.update(container_cleanup=supervisor.cleanup_registered(), calls=budget.calls,
                      checks=grades, physical_sends=gate.handoffs, cost_cny=None,
+                     token_usage_complete=complete,
                      elapsed_s=time.monotonic() - started, stop_reason=broker.stop_reason,
                      network_sealed_reason=gate.network_sealed_reason,
                      sealed_reason=budget.sealed_reason,
