@@ -168,7 +168,11 @@ class Completion:
                              ("name", function.get("name"))):
             if value is None:
                 continue
-            if not isinstance(value, str) or not value or (field == "type" and value != "function"):
+            if not isinstance(value, str):
+                raise ProtocolError("invalid tool identity")
+            if not value:
+                continue
+            if field == "type" and value != "function":
                 raise ProtocolError("invalid tool identity")
             previous = getattr(call, field)
             if previous is not None:

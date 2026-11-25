@@ -216,7 +216,10 @@ async def test_unicode_crlf_keepalive_multi_index_current_usage_and_original_ids
     data += frame({"content": "答案", "tool_calls": [tool(1, "svc-1", arguments='{"path":'),
                                                      tool(arguments='{"path":')]})
     data += frame({"tool_calls": [{"index": 0, "function": {"arguments": '"甲"}'}},
-                                  {"index": 1, "function": {"arguments": '"乙"}'}}]})
+                                  {"index": 1, "id": None, "type": None,
+                                   "function": {"name": "", "arguments": '"乙"'}},
+                                  {"index": 1, "id": "", "type": "",
+                                   "function": {"name": "", "arguments": "}"}}]})
     data += frame(finish="tool_calls", usage={"prompt_tokens": 100, "completion_tokens": 20,
         "prompt_cache_hit_tokens": 70, "prompt_cache_miss_tokens": 30,
         "completion_tokens_details": {"reasoning_tokens": 10},
@@ -304,6 +307,10 @@ async def test_cache_usage_survives_cancellation_once():
     frame(finish="aborted") + DONE,
     frame(finish="unexpected") + DONE,
     frame({"tool_calls": [tool(), {"index": 0, "id": "conflict"}]}, "tool_calls") + DONE,
+    frame({"tool_calls": [tool(), {"index": 0, "function": {"name": "read"}}]}, "tool_calls") + DONE,
+    frame({"tool_calls": [tool(name="")]}, "tool_calls") + DONE,
+    frame({"tool_calls": [tool(id="")]}, "tool_calls") + DONE,
+    frame({"tool_calls": [tool(name=0)]}, "tool_calls") + DONE,
 ])
 async def test_bad_stream_preserves_partial_and_never_delivers_executable_calls(tail):
     events, _ = await collect(frame({"reasoning_content": "片段"}) + tail)
