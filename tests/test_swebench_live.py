@@ -184,6 +184,9 @@ def test_repo_tests_section_and_script_stay_outside_workspace(tmp_path):
         workspace, "frozen-check-command", repo_tests=profile)
     assert "Local repository tests" not in plain
     assert "Local repository tests" in prompt
+    assert "regression you introduced" not in prompt
+    assert "base commit" in prompt and "check-1 as authoritative" in prompt
+    assert "--tb=short" in profile["commands"]["ansible"]
     assert str((child_root / REPO_TESTS_SCRIPT).resolve()) in prompt
     assert info.version.endswith("+repo-tests-v1")
 

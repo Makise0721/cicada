@@ -60,12 +60,12 @@ EVALUATION_SCOPE = {
 # 每题官方 run_script.sh 的选测命令形状; 旁路容器不挂 /tests, 命令必须自包含。
 REPO_TEST_COMMANDS = {
     "ansible": ("PYTHONPATH=/app/lib:/app/test/lib python -m pytest {paths} "
-                "-v --tb=line -p no:cacheprovider"),
+                "-v --tb=short -p no:cacheprovider"),
     "qutebrowser": ("QT_QPA_PLATFORM=offscreen dbus-run-session -- python -m pytest {paths} "
-                    "-v --tb=line -p no:cacheprovider --disable-warnings --benchmark-disable"),
+                    "-v --tb=short -p no:cacheprovider --disable-warnings --benchmark-disable"),
     # ansible2 与 ansible 同仓同镜像, 仅实例不同; 选测命令形状一致。
     "ansible2": ("PYTHONPATH=/app/lib:/app/test/lib python -m pytest {paths} "
-                 "-v --tb=line -p no:cacheprovider"),
+                 "-v --tb=short -p no:cacheprovider"),
 }
 
 
@@ -225,7 +225,8 @@ def compose_batch_prompt(workspace, command, profile=None, repo_tests=None):
             f'- Run existing tests with the powershell tool: & "{script}" <test path> [more paths]\n'
             "- It runs the task image read-only over this workspace; only tests already in "
             "the repository are visible, hidden grading tests are not.\n"
-            "- A test that passed before your change and fails here is a regression you introduced.\n"
+            "- Repository tests come from the base commit, so tests targeting changed behavior "
+            "may still expect the old behavior; use them for diagnosis and treat check-1 as authoritative.\n"
             "- Re-run the check after running tests so the receipt matches the final code.\n"
         )
         info = replace(info, version=info.version + "+repo-tests-v1",
