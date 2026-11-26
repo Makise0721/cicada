@@ -392,3 +392,70 @@ def test_normal_mode_check_tool_not_registered(tmp_path):
     proc = run_cli("--workspace", str(repo), "--script", str(script), "任务")
     assert proc.returncode == 0  # 工具错误反馈给模型, 模型继续 stop
     assert "unknown tool: check" in proc.stdout
+
+
+# --- 单次检查模式: 未交付空停有界续跑保护 ------------------------------------------------
+
+
+def test_blocked_stop_continuation_recovers_and_bounds_retries(tmp_path):
+    # 场景 1: 失败检查后空停, 开启续跑 1 次后继续修复并重跑检查, 最终可交付 (rc=0)
+    repo = make_repo(tmp_path)
+    script = write_script(repo, [
+        run_check("c1"),
+        stop("Let's implement."),
+        read_app("r1"),
+        edit_app("e1", "def build_run_summary(result):", "def build_run_summary(result, tools_ok=False):"),
+        run_check("c2"),
+        stop("修复完成并已通过检查。"),
+    ])
+    proc = checked_cli(repo, script, "--continue-on-blocked-stop", "1")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    section = delivery(proc.stdout)
+    assert "[delivery can_deliver=true model_stopped=true]" in section
+
+    # 场景 2: 达到续跑上限仍未通过时停止并返回 rc=3 (不再无限续跑)
+    bound_root = tmp_path / "bound"
+    bound_root.mkdir()
+    repo2 = make_repo(bound_root)
+    script2 = write_script(repo2, [
+        run_check("c1"),
+        stop("第一次空停"),
+        stop("第二次仍无法解决"),
+    ])
+    proc2 = checked_cli(repo2, script2, "--continue-on-blocked-stop", "1")
+    assert proc2.returncode == 3, proc2.stdout + proc2.stderr
+    assert "[delivery can_deliver=false model_stopped=true]" in delivery(proc2.stdout)
+
+
+def test_blocked_stop_continuation_respects_uncertain_latch_and_cli_bounds(tmp_path):
+    # process_uncertain 锁存后绝不续跑 (即使配置了续跑上限)
+    repo = make_repo(tmp_path)
+    script = write_script(repo, [
+        run_check("c1"),
+        stop("超时后停止"),
+    ])
+    proc = run_cli(
+        "--workspace", str(repo), "--script", str(script),
+        "--check-command", "Start-Sleep -Seconds 5",
+        "--check-timeout", "0.5",
+        "--continue-on-blocked-stop", "2",
+        "任务",
+    )
+    assert proc.returncode == 3, proc.stdout + proc.stderr
+    assert "process_uncertain=true" in delivery(proc.stdout)
+
+    # 非法 CLI 组合拒绝 (rc=2)
+    no_check = run_cli("--workspace", str(repo), "--script", str(script), "--continue-on-blocked-stop", "1", "任务")
+    assert no_check.returncode == 2
+    assert "--check-command" in no_check.stderr
+
+    out_of_range = checked_cli(repo, script, "--continue-on-blocked-stop", "6")
+    assert out_of_range.returncode == 2
+    assert "--continue-on-blocked-stop" in out_of_range.stderr
+
+    negative = checked_cli(repo, script, "--continue-on-blocked-stop", "-1")
+    assert negative.returncode == 2
+    assert "--continue-on-blocked-stop" in negative.stderr
+
+    list_conflict = run_cli("--workspace", str(repo), "--list-sessions", "--continue-on-blocked-stop", "1")
+    assert list_conflict.returncode == 2

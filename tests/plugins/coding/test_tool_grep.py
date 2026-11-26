@@ -60,13 +60,15 @@ def test_spec_schema_matches_declared_parameters(workspace):
     assert spec.name == "grep"
     assert spec.parameters["required"] == ["pattern"]
     assert spec.parameters["additionalProperties"] is False
-    assert spec.parameters["properties"]["context"]["maximum"] == 8
+    assert "maximum" not in spec.parameters["properties"]["context"]
+    assert spec.parameters["properties"]["context"]["minimum"] == 0
     assert spec.parameters["properties"]["limit"]["maximum"] == 500
     with pytest.raises(jsonschema.ValidationError):
         jsonschema.validate({"pattern": "x", "offset": 1}, spec.parameters)
     with pytest.raises(jsonschema.ValidationError):
-        jsonschema.validate({"pattern": "x", "context": 9}, spec.parameters)
+        jsonschema.validate({"pattern": "x", "context": -1}, spec.parameters)
     jsonschema.validate({"pattern": "x"}, spec.parameters)
+    jsonschema.validate({"pattern": "x", "context": 40}, spec.parameters)
     jsonschema.validate(
         {"pattern": "x", "path": "src", "include": "**/*.py", "ignore_case": True, "regex": False,
          "context": 6, "limit": 10},
@@ -121,6 +123,42 @@ async def test_grep_zero_matches_is_not_an_error(workspace):
     assert result.details["shown"] == 0
     assert result.details["complete"] is True
     assert "No matches found" in result.content
+
+
+async def test_grep_context_clamped_to_max(workspace):
+    big = workspace.root / "src" / "many.txt"
+    big.write_text("\n".join(f"line-{i}" for i in range(1, 31)) + "\n", encoding="utf-8")
+    git(workspace.root, "add", "src/many.txt")
+
+    result = await run(tool_for(workspace), pattern="line-15", path="src/many.txt", context=40)
+    assert result.is_error is False
+    assert "context=8 context_clamped_from=40" in result.content.splitlines()[0]
+    blocks = rows_of(result)
+    assert len(blocks) == 1
+    assert blocks[0]["lines"] == "7-23"
+
+    workspace.output_dir.mkdir(parents=True, exist_ok=True)
+    artifact = workspace.output_dir / "cmd-out.txt"
+    artifact.write_text("\n".join(f"out-{i}" for i in range(1, 31)) + "\n", encoding="utf-8")
+    art_result = await run(tool_for(workspace), pattern="out-15", path=str(artifact), context=12)
+    assert art_result.is_error is False
+    assert "context=8 context_clamped_from=12" in art_result.content.splitlines()[0]
+    assert rows_of(art_result)[0]["lines"] == "7-23"
+
+    huge = await run(tool_for(workspace), pattern="line-15", path="src/many.txt", context=10**5000)
+    assert huge.is_error is False
+    assert "context=8 context_clamped_from=>999999" in huge.content.splitlines()[0]
+
+    with pytest.raises(search.SearchError):
+        await search.run_grep(
+            workspace, GitInventory(workspace), pattern="line-15", raw_path="src/many.txt",
+            include="**/*", ignore_case=False, context=True, limit=10, cancel=CancelToken(),
+        )
+    with pytest.raises(search.SearchError):
+        await search.run_grep(
+            workspace, GitInventory(workspace), pattern="line-15", raw_path="src/many.txt",
+            include="**/*", ignore_case=False, context=-1, limit=10, cancel=CancelToken(),
+        )
 
 
 async def test_grep_truncation_reports_incomplete(workspace):

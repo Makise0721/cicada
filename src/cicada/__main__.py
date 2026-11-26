@@ -207,6 +207,7 @@ def _run_list_sessions(args: argparse.Namespace) -> int:
     if (
         args.save_session or args.resume is not None or args.resume_with_current_config
         or args.tui or args.skill is not None
+        or getattr(args, 'continue_on_blocked_stop', 0) != 0
         or any(getattr(args, field, None) is not None for field in
                ('cost_limit_cny', 'cost_profile', 'max_model_calls', 'export_report'))
     ):
@@ -876,6 +877,7 @@ async def _run(args: argparse.Namespace, *, user_config_store: UserConfigStore |
         cost_control=cost_control,
         runtime_dir=workspace_state_dir(workspace),
         workspace_overview=collect_workspace_overview(workspace),
+        max_blocked_continuations=getattr(args, "continue_on_blocked_stop", 0),
     )
     if args.tui:
         assert run_tui_session_fn is not None
@@ -1158,6 +1160,13 @@ v1仅适用于DeepSeek官方，输入上界1,100,000；其他实例必须使用�
         help=(
             f"检查命令超时秒数 (默认 {CHECK_TIMEOUT_DEFAULT_S:g}; 范围 "
             f"({CHECK_TIMEOUT_MIN_S:g}, {CHECK_TIMEOUT_MAX_S:g}]; 仅检查模式)"
+        ),
+    )
+    parser.add_argument(
+        "--continue-on-blocked-stop", type=int, default=0, metavar="N",
+        help=(
+            "单次检查模式下, 若必需检查仍未通过且模型空停, 最多自动续跑 N 次 (默认 0 关闭, 范围 0..5; "
+            "需配 --check-command, 与 --tui 互斥, process_uncertain 锁存时不续跑)"
         ),
     )
     parser.add_argument(

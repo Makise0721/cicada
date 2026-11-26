@@ -140,6 +140,72 @@ async def test_invalid_edits_rejected_and_file_unchanged(tmp_path):
         assert f.read_bytes() == original  # 任一非法 → 整体不写盘
 
 
+async def test_batch_skips_noop_edits_when_other_edits_apply(tmp_path):
+    ws, tool = make(tmp_path)
+    f = ws.root / "a.txt"
+    f.write_text("aa\nbb\ncc\ndd\n", encoding="utf-8")
+    await read_basis(ws, "a.txt")
+
+    # 混合批处理: 跳过无变化项, 原子应用有效替换并如实标注
+    r = await run(
+        tool,
+        path="a.txt",
+        edits=[
+            {"old_text": "aa", "new_text": "AA"},
+            {"old_text": "bb", "new_text": "bb"},
+            {"old_text": "dd", "new_text": "DD"},
+        ],
+    )
+    assert not r.is_error, r.content
+    assert f.read_text(encoding="utf-8") == "AA\nbb\ncc\nDD\n"
+    assert r.details["skipped_noop_edits"] == [1]
+    assert "2 replacement(s) (1 no-op edit(s) skipped)" in r.content.splitlines()[0]
+
+    # 全部为无变化项仍拒绝不写盘
+    r_all_noop = await run(
+        tool,
+        path="a.txt",
+        edits=[
+            {"old_text": "AA", "new_text": "AA"},
+            {"old_text": "DD", "new_text": "DD"},
+        ],
+    )
+    assert r_all_noop.is_error
+    assert r_all_noop.details["mutation"]["state"] == "not_written"
+    assert "identical" in r_all_noop.content
+
+    # 无变化项与其他编辑重叠仍整批拒绝
+    r_overlap = await run(
+        tool,
+        path="a.txt",
+        edits=[
+            {"old_text": "AA\nbb", "new_text": "AA\nbb"},
+            {"old_text": "bb\ncc", "new_text": "BB\ncc"},
+        ],
+    )
+    assert r_overlap.is_error
+    assert r_overlap.details["mutation"]["state"] == "not_written"
+    assert "overlap" in r_overlap.content
+    assert f.read_text(encoding="utf-8") == "AA\nbb\ncc\nDD\n"
+
+    # 空列表与混合批中无变化项锚点缺失均拒绝不写盘
+    r_empty = await run(tool, path="a.txt", edits=[])
+    assert r_empty.is_error and r_empty.details["mutation"]["state"] == "not_written"
+    assert "empty" in r_empty.content
+
+    r_missing_noop = await run(
+        tool,
+        path="a.txt",
+        edits=[
+            {"old_text": "AA", "new_text": "A1"},
+            {"old_text": "missing", "new_text": "missing"},
+        ],
+    )
+    assert r_missing_noop.is_error and r_missing_noop.details["mutation"]["state"] == "not_written"
+    assert "not found" in r_missing_noop.content
+    assert f.read_text(encoding="utf-8") == "AA\nbb\ncc\nDD\n"
+
+
 async def test_lf_roundtrip_preserves_trailing_no_newline(tmp_path):
     ws, tool = make(tmp_path)
     f = ws.root / "a.txt"

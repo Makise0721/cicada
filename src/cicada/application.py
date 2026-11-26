@@ -3,6 +3,7 @@
 from ._application.contracts import (
     ApplicationPhase,
     SessionStateName,
+    MAX_BLOCKED_CONTINUATIONS,
     ApplicationConfig,
     PersistenceConfig,
     RequestOutcome,

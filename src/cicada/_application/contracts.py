@@ -23,6 +23,7 @@ from cicada.persistence.contracts import (
 from cicada.restore_points import RewindRestoreResult
 from cicada.plugins.coding.verification_contracts import (
     ChangeEvidence,
+    MAX_BLOCKED_CONTINUATIONS,
     VerificationPlan,
     VerificationView,
 )
@@ -67,6 +68,8 @@ class ApplicationConfig:
     runtime_dir: Path | None = None
     # 进程级静态工作区画像: 经投影附加到 system_prompt 尾部, 不进 prompt_sha256
     workspace_overview: str = ""
+    # 单次/批处理未交付空停保护: 必需检查仍 blocked 且未锁存 process_uncertain 时最多续跑 N 次 (默认 0 关闭)
+    max_blocked_continuations: int = 0
 
     def __post_init__(self) -> None:
         if not isinstance(self.workspace, Path):
@@ -93,6 +96,16 @@ class ApplicationConfig:
             raise ValueError('runtime_dir must be a Path or None')
         if not isinstance(self.workspace_overview, str):
             raise ValueError('workspace_overview must be a str')
+        if (
+            isinstance(self.max_blocked_continuations, bool)
+            or not isinstance(self.max_blocked_continuations, int)
+            or not 0 <= self.max_blocked_continuations <= MAX_BLOCKED_CONTINUATIONS
+        ):
+            raise ValueError(
+                f"max_blocked_continuations must be an integer between 0 and {MAX_BLOCKED_CONTINUATIONS}"
+            )
+        if self.max_blocked_continuations > 0 and self.plan is None:
+            raise ValueError("max_blocked_continuations requires a verification plan")
         if self.persistence is not None:
             if not isinstance(self.persistence, PersistenceConfig):
                 raise ValueError("persistence must be a PersistenceConfig or None")

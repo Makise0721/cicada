@@ -10,7 +10,7 @@ from cicada.costs import CostError, CostLedger, CostProfile, positive_amount
 from cicada.persistence.contracts import LaunchIdentity, PersistenceError, StoredIdentity
 from cicada.plugins.deepseek import DeepSeekConfig
 from cicada.plugins.deepseek.protocol import BASE_URL as DEEPSEEK_BASE_URL, REQUEST_LIMIT
-from cicada.plugins.coding.verification_contracts import CheckDefinition
+from cicada.plugins.coding.verification_contracts import CheckDefinition, MAX_BLOCKED_CONTINUATIONS
 from cicada.plugins.session_store.store import validate_session_id
 from cicada.state_paths import workspace_state_dir
 from cicada.user_config import (
@@ -109,6 +109,21 @@ def validate_model_args(
         return (), error
     if checks and args.num_ctx is not None and args.num_ctx < CHECK_MODE_MIN_NUM_CTX:
         return (), f"检查模式要求 --num-ctx >= {CHECK_MODE_MIN_NUM_CTX}, 收到 {args.num_ctx}"
+    continuations = getattr(args, "continue_on_blocked_stop", 0)
+    if (
+        isinstance(continuations, bool)
+        or not isinstance(continuations, int)
+        or not 0 <= continuations <= MAX_BLOCKED_CONTINUATIONS
+    ):
+        return (), (
+            f"--continue-on-blocked-stop 必须在 [0, {MAX_BLOCKED_CONTINUATIONS}] 整数范围内, "
+            f"收到 {continuations}"
+        )
+    if continuations > 0:
+        if args.tui:
+            return (), "--continue-on-blocked-stop 仅用于单次检查模式, 不能与 --tui 组合"
+        if not checks:
+            return (), "--continue-on-blocked-stop 只能与 --check-command 一起使用"
     return checks, None
 
 

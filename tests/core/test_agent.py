@@ -593,3 +593,47 @@ async def test_concurrent_child_cancelled_before_first_step_does_not_spin():
     tool_results = [m.result for m in result.messages if isinstance(m, ToolResultMessage)]
     assert [r.call_id for r in tool_results] == ["c1", "c2"]
     assert all(r.is_error and r.content == "cancelled before execution" for r in tool_results)
+
+
+async def test_on_stop_error_cancel_and_max_turns_bounds():
+    # 1. on_stop 抛普通异常: 闭合 RunFinished(error) 且保留已累计的 model_calls
+    model, agent = make_agent([[TextDelta("done"), StreamDone("stop")]])
+    events = []
+    agent.subscribe(events.append)
+
+    async def exploding_stop(_messages, _cancel):
+        raise RuntimeError("stop hook exploded")
+
+    result = await agent.run("x", on_stop=exploding_stop)
+    assert result.stop_reason == "error"
+    assert "stop hook exploded" in (result.error or "")
+    assert len(result.model_calls) == 1
+    assert isinstance(events[-1], RunFinished) and events[-1].stop_reason == "error"
+
+    # 2. on_stop 期间外部取消 / 抛 CancelledError: 闭合 RunFinished(aborted)
+    model2, agent2 = make_agent([[TextDelta("done"), StreamDone("stop")]])
+    events2 = []
+    agent2.subscribe(events2.append)
+    token = CancelToken()
+
+    async def cancelling_stop(_messages, cancel):
+        cancel.cancel()
+        return "should not continue"
+
+    result2 = await agent2.run("x", token, on_stop=cancelling_stop)
+    assert result2.stop_reason == "aborted"
+    assert len(model2.requests) == 1
+    assert isinstance(events2[-1], RunFinished) and events2[-1].stop_reason == "aborted"
+
+    # 3. 达到 max_turns 边界时不触发 on_stop
+    model3, agent3 = make_agent([[TextDelta("done"), StreamDone("stop")]], max_turns=1)
+    called = False
+
+    async def should_not_run(_messages, _cancel):
+        nonlocal called
+        called = True
+        return "continue"
+
+    result3 = await agent3.run("x", on_stop=should_not_run)
+    assert result3.stop_reason == "stop"
+    assert called is False

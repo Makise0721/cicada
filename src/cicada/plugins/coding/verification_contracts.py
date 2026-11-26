@@ -17,6 +17,7 @@ from cicada.plugins.coding.inventory import DEFAULT_EXCLUSIONS, POLICY_ID
 VERIFICATION_CAPABILITY = "coding.verification"
 SCHEMA_VERSION = 1
 SNAPSHOT_SCHEMA_VERSION = 2
+MAX_BLOCKED_CONTINUATIONS = 5
 ExecutionStatus = Literal["exited", "launch_failed", "timed_out", "cancelled", "error"]
 VerificationStatus = Literal["passed", "failed", "blocked"]
 CheckStatus = Literal["not_run", "passed", "failed", "blocked"]

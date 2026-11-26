@@ -619,6 +619,12 @@ async def run_grep(
     regex: bool = True,
 ) -> tuple[Rendered, dict[str, int]]:
     started = time.monotonic()
+    if isinstance(context, bool) or not isinstance(context, int) or context < 0:
+        raise SearchError("invalid_context", "context must be a non-negative integer")
+    clamped_from: int | None = None
+    if context > GREP_MAX_CONTEXT:
+        clamped_from = context
+        context = GREP_MAX_CONTEXT
     needle = _prepare_needle(pattern, ignore_case and not regex)
     expression = None
     if regex:
@@ -643,6 +649,7 @@ async def run_grep(
             ignore_case=ignore_case,
             regex=regex,
             context=context,
+            context_clamped_from=clamped_from,
             limit=limit,
             cancel=cancel,
             started=started,
@@ -810,10 +817,15 @@ async def run_grep(
             if truncated:
                 break
     _checkpoint(cancel, started)  # 渲染前仍验证截止, 不把超时扫描当完整结果
+    clamped_note = (
+        f" context_clamped_from={clamped_from if clamped_from <= 999_999 else '>999999'}"
+        if clamped_from is not None
+        else ""
+    )
     header = (
         f"[grep pattern={_json(pattern)} path={_json(raw_path)} include={_json(include)} "
         f"regex={str(regex).lower()} "
-        f"ignore_case={str(ignore_case).lower()} context={context} limit={limit} "
+        f"ignore_case={str(ignore_case).lower()} context={context}{clamped_note} limit={limit} "
         f"root={_json(str(workspace.root))} files={len(scope.files)} "
         f"policy={record.policy_id} excluded={record.excluded_count}]"
     )
@@ -842,6 +854,7 @@ async def _run_grep_artifact(
     ignore_case: bool,
     regex: bool,
     context: int,
+    context_clamped_from: int | None = None,
     limit: int,
     cancel: CancelToken,
     started: float,
@@ -978,10 +991,15 @@ async def _run_grep_artifact(
                                 reason = reason or "limit"
                                 break
     _checkpoint(cancel, started)
+    clamped_note = (
+        f" context_clamped_from={context_clamped_from if context_clamped_from <= 999_999 else '>999999'}"
+        if context_clamped_from is not None
+        else ""
+    )
     header = (
         f"[grep pattern={_json(pattern)} path={_json(raw_path)} include={_json(include)} "
         f"regex={str(regex).lower()} "
-        f"ignore_case={str(ignore_case).lower()} context={context} limit={limit} "
+        f"ignore_case={str(ignore_case).lower()} context={context}{clamped_note} limit={limit} "
         f"root={_json(str(workspace.output_dir))} files=1 "
         f"policy={ARTIFACT_POLICY_ID} excluded=0]"
     )

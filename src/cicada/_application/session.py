@@ -1643,7 +1643,10 @@ class ApplicationSession:
             # epoch_id、session_id); 建立失败即拒绝本次请求并诊断, 不静默降级为
             # 无捕获请求, 也经同一 closing 路径收尾。非持久/关闭捕获时零副作用。
             restore_opened = self._open_restore_capture()
-            result = await self._app.agent.run(prompt, token, history=tuple(self._history))
+            on_stop = self._make_blocked_stop_handler()
+            result = await self._app.agent.run(
+                prompt, token, history=tuple(self._history), on_stop=on_stop
+            )
             if self._request_subagent_calls:
                 result = replace(
                     result,
@@ -1713,6 +1716,44 @@ class ApplicationSession:
         self._last_request_model = self._config.model_label
         self._notify(RequestCompleted(outcome))
         return outcome
+
+    def _has_cost_allowance(self) -> bool:
+        cost_control = self._config.cost_control
+        if cost_control is None:
+            return True
+        snap = cost_control.snapshot
+        if snap.sealed_reason is not None:
+            return False
+        if snap.max_calls is not None and snap.calls >= snap.max_calls:
+            return False
+        route = self._model_route
+        if route is not None:
+            try:
+                cost_control.validate_identity(route.binding.identity)
+            except CostError:
+                return False
+        return True
+
+    def _make_blocked_stop_handler(self):
+        limit = self._config.max_blocked_continuations
+        if limit <= 0 or self._service is None or self._policy is None:
+            return None
+        policy = self._policy
+        used = 0
+
+        async def on_blocked_stop(messages: tuple[Message, ...], cancel: CancelToken) -> str | None:
+            nonlocal used
+            if used >= limit or cancel.cancelled or self._closing or not self._has_cost_allowance():
+                return None
+            view = await policy.refresh_control_view(messages, cancel)
+            if cancel.cancelled or self._closing or view.process_uncertain or not view.blocking_reasons:
+                return None
+            if not self._has_cost_allowance():
+                return None
+            used += 1
+            return _blocked_continuation_prompt(view, used, limit)
+
+        return on_blocked_stop
 
     def _open_restore_capture(self) -> bool:
         """begin 成功后建立本请求的捕获上下文 (C2); 失败即拒绝请求并诊断.
@@ -2698,6 +2739,18 @@ def _unavailable_view(reason: str) -> VerificationView:
         receipts=(),
         process_uncertain=False,
         blocking_reasons=(reason,),
+    )
+
+
+def _blocked_continuation_prompt(view: VerificationView, attempt: int, limit: int) -> str:
+    reasons = "; ".join(view.blocking_reasons) if view.blocking_reasons else "required checks have not passed on the current code"
+    return (
+        f"[Delivery still blocked (continuation {attempt}/{limit})]\n"
+        f"Program verification status: {reasons}.\n"
+        "You stopped without calling any tool while required checks are still not passing on the "
+        "current snapshot. Continue diagnosing, apply the remaining fix, and re-run the required "
+        "check(s). If you have already concluded the remaining failure cannot be resolved, stop "
+        "again and report the exact blocker."
     )
 
 

@@ -269,22 +269,10 @@ class RunPolicy:
                 "incoming ModelRequest already carries a request_context; "
                 "only the RunPolicy may write it"
             )
-        prefix_length = self._history.proof.length
-        if prefix_length:
-            # 恢复前缀先核对后发送: 缺失/重排/改动拒绝, 不退回按内容猜归属 (契约 §5)
-            self._history.proof.validate(request.messages)
-        # 终结扫描与账本核对只看新后缀: 前缀走历史路径, 不按当前账本锁存
-        scan = _scan_terminal_facts(request.messages[prefix_length:])
-        for reason in scan.reasons:
-            self.service.mark_process_uncertain(reason)
-        view = await self.service.refresh(cancel)
-        # 回执身份只能在 refresh 之后核对真实账本; 未知/不可信一律保守锁存
-        reconciled = _reconcile_receipts(scan, view)
-        for reason in reconciled:
-            self.service.mark_process_uncertain(reason)
-        # 账本核对发生在本轮 refresh 之后: 交给 inner 的验证上下文必须已包含本轮新锁存
-        # 的不能交付原因, 不能推迟到下一轮 (否则本轮模型仍看不见本轮新锁存)。
-        control = _control_view_with_latches(view, reconciled)
+        control = await self.refresh_control_view(request.messages, cancel)
+        if cancel.cancelled:
+            yield StreamDone("aborted")
+            return
         context = _request_context_text(control, self.config)
         if context is None:
             # 核心身份超限: 拒绝本轮, 零 inner/provider 调用; 已发生锁存保留.
@@ -305,6 +293,27 @@ class RunPolicy:
         )
         async for event in self.inner.stream(projected, cancel):
             yield event
+
+    async def refresh_control_view(
+        self, messages: tuple[Message, ...], cancel: CancelToken
+    ) -> VerificationView:
+        """同步终结扫描、refresh 与回执账本核对，返回含本轮新锁存的不可变控制视图。"""
+        prefix_length = self._history.proof.length
+        if prefix_length:
+            # 恢复前缀先核对后发送: 缺失/重排/改动拒绝, 不退回按内容猜归属 (契约 §5)
+            self._history.proof.validate(messages)
+        # 终结扫描与账本核对只看新后缀: 前缀走历史路径, 不按当前账本锁存
+        scan = _scan_terminal_facts(messages[prefix_length:])
+        for reason in scan.reasons:
+            self.service.mark_process_uncertain(reason)
+        view = await self.service.refresh(cancel)
+        # 回执身份只能在 refresh 之后核对真实账本; 未知/不可信一律保守锁存
+        reconciled = _reconcile_receipts(scan, view)
+        for reason in reconciled:
+            self.service.mark_process_uncertain(reason)
+        # 账本核对发生在本轮 refresh 之后: 交给调用方的控制视图必须已包含本轮新锁存
+        # 的不能交付原因, 不能推迟到下一轮。
+        return _control_view_with_latches(view, reconciled)
 
     def _scan_terminal_facts(self, messages: tuple[Message, ...]) -> None:
         """按终结点事实保守锁存 process_uncertain (账本可核对的部分留给 refresh 之后)."""

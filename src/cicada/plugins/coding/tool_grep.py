@@ -9,7 +9,6 @@ from cicada.core.ports import ToolContext, ToolSpec
 from cicada.plugins.coding.inventory import GitInventory
 from cicada.plugins.coding.search import (
     GREP_DEFAULT_LIMIT,
-    GREP_MAX_CONTEXT,
     GREP_MAX_LIMIT,
     SearchError,
     run_grep,
@@ -40,7 +39,7 @@ class GrepTool:
                 "with 1-based line numbers that can be passed directly to read. "
                 "include filters by glob: without '/' it matches filenames at any depth "
                 "(e.g. '*.py'), with '/' it matches relative to path. "
-                "context adds up to 8 surrounding lines; ignore_case uses Unicode casefold. "
+                "context adds surrounding lines (capped at 8); ignore_case uses Unicode casefold. "
                 "Output is capped at 24 KiB UTF-8; narrow path, include, or pattern if truncated."
             ),
             parameters={
@@ -54,7 +53,6 @@ class GrepTool:
                     "context": {
                         "type": "integer",
                         "minimum": 0,
-                        "maximum": GREP_MAX_CONTEXT,
                     },
                     "limit": {
                         "type": "integer",

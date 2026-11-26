@@ -41,8 +41,9 @@ class EditTool:
                 "Apply atomic exact-match replacements to an existing UTF-8 file. "
                 "The file must be read first (and re-read if modified since). "
                 "Every old_text must match uniquely in the original content; if any edit is "
-                "invalid or overlaps, nothing is written. Returns a unified diff capped at "
-                "50 KiB UTF-8; oversized full diffs are written to a unique file in the "
+                "invalid or overlaps, nothing is written. Identical no-op edits in a multi-edit "
+                "batch are skipped when at least one edit makes a change. Returns a unified diff "
+                "capped at 50 KiB UTF-8; oversized full diffs are written to a unique file in the "
                 "user-level runtime state directory."
             ),
             parameters={
@@ -70,7 +71,7 @@ class EditTool:
 
     async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
         edits = arguments["edits"]
-        captured: dict[str, str] = {}
+        captured: dict[str, Any] = {}
 
         def transform(original: bytes) -> bytes:
             return self._transform(original, edits, captured)
@@ -108,7 +109,7 @@ class EditTool:
 
     # ---- 纯字节转换 (队列内核对依据后调用; 可预期失败抛 MutationRejected) ----
 
-    def _transform(self, original: bytes, edits: list[dict[str, str]], captured: dict[str, str]) -> bytes:
+    def _transform(self, original: bytes, edits: list[dict[str, str]], captured: dict[str, Any]) -> bytes:
         has_bom = original.startswith(BOM)
         try:
             text = (original[3:] if has_bom else original).decode("utf-8")
@@ -127,16 +128,16 @@ class EditTool:
             newline = "\n"
         normalized = text.replace("\r\n", "\n").replace("\r", "\n")
 
+        if not edits:
+            raise MutationRejected("invalid_edit", "edits must not be empty")
         spans: list[tuple[int, int, str]] = []
+        matched_ranges: list[tuple[int, int]] = []
+        noop_indices: list[int] = []
         for index, edit in enumerate(edits):
             old = edit["old_text"].replace("\r\n", "\n").replace("\r", "\n")
             new = edit["new_text"].replace("\r\n", "\n").replace("\r", "\n")
             if old == "":
                 raise MutationRejected("invalid_edit", f"edit {index}: old_text must not be empty")
-            if new == old:
-                raise MutationRejected(
-                    "invalid_edit", f"edit {index}: new_text is identical to old_text"
-                )
             count = normalized.count(old)
             if count == 0:
                 raise MutationRejected(
@@ -148,29 +149,42 @@ class EditTool:
                     f"edit {index}: old_text matches {count} times in file; make it unique",
                 )
             start = normalized.find(old)
-            spans.append((start, start + len(old), new))
+            end = start + len(old)
+            matched_ranges.append((start, end))
+            if new == old:
+                noop_indices.append(index)
+                continue
+            spans.append((start, end, new))
 
-        spans.sort(key=lambda span: span[0])
-        for (s1, e1, _), (s2, _, _) in zip(spans, spans[1:]):
+        matched_ranges.sort(key=lambda span: span[0])
+        for (s1, e1), (s2, _) in zip(matched_ranges, matched_ranges[1:]):
             if s2 < e1:
                 raise MutationRejected(
                     "invalid_edit",
                     f"edits overlap between offsets {s1}..{e1} and {s2}; rejected",
                 )
 
+        if not spans:
+            raise MutationRejected(
+                "invalid_edit", f"edit {noop_indices[0]}: new_text is identical to old_text"
+            )
+
+        spans.sort(key=lambda span: span[0])
         applied = normalized
         for start, end, new in reversed(spans):
             applied = applied[:start] + new + applied[end:]
 
         captured["original"] = normalized
         captured["applied"] = applied
+        captured["applied_count"] = len(spans)
+        captured["skipped_noop"] = noop_indices
         out_text = applied.replace("\n", newline) if newline != "\n" else applied
         return (BOM if has_bom else b"") + out_text.encode("utf-8")
 
     # ---- 结果渲染 (契约 C4: 真实状态优先, 提交事实先于附属成败) ----
 
     def _render(
-        self, ctx: ToolContext, outcome: MutationOutcome, count: int, captured: dict[str, str]
+        self, ctx: ToolContext, outcome: MutationOutcome, count: int, captured: dict[str, Any]
     ) -> ToolResult:
         path = Path(outcome.canonical_path)
         display = self._display(path)
@@ -215,13 +229,18 @@ class EditTool:
         diff, first_changed_line = self._diff(
             path, captured.get("original", ""), captured.get("applied", "")
         )
+        applied_count = int(captured.get("applied_count", count))
+        skipped_noop = list(captured.get("skipped_noop", ()))
+        noop_note = f" ({len(skipped_noop)} no-op edit(s) skipped)" if skipped_noop else ""
         header = (
-            f"[mutation=committed] edit applied: {display}, {count} replacement(s), "
+            f"[mutation=committed] edit applied: {display}, {applied_count} replacement(s){noop_note}, "
             f"first changed line {first_changed_line}"
         )
         if outcome.cleanup_warning:
             header += f"; cleanup warning: {outcome.cleanup_warning}"
         details.update({"diff": diff, "first_changed_line": first_changed_line})
+        if skipped_noop:
+            details["skipped_noop_edits"] = skipped_noop
         warning = self._commit_warning(outcome)
         if warning is None:
             if diff == "":

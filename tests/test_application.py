@@ -1036,3 +1036,55 @@ async def test_active_close_owns_native_file_worker_until_actual_finish(tmp_path
     result = await ReadTool(workspace).execute(
         {"path": "created.txt"}, ToolContext(call_id="after", cancel=CancelToken()))
     assert not result.is_error and "created" in result.content
+
+
+async def test_blocked_stop_continuation_skipped_when_cost_allowance_exhausted(tmp_path):
+    import json
+    import httpx
+    from cicada.costs import CostLedger
+    from cicada.plugins.deepseek import DeepSeekConfig, deepseek_plugin
+
+    root = _repo(tmp_path)
+    plan = VerificationPlan(
+        generate_verification_run_id(),
+        root,
+        (CheckDefinition("check-1", "exit 1"),),
+    )
+    requests_sent = 0
+
+    def handle(_request):
+        nonlocal requests_sent
+        requests_sent += 1
+        payload = {
+            "choices": [{"index": 0, "delta": {"content": "无法继续"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 50, "completion_tokens": 5},
+        }
+        body = ("data: " + json.dumps(payload, ensure_ascii=False) + "\n\ndata: [DONE]\n\n").encode()
+        return httpx.Response(200, content=body)
+
+    ledger = CostLedger(tmp_path / "cost", max_calls=1)
+    session = await open_application(
+        ApplicationConfig(
+            workspace=root,
+            system_prompt="test",
+            prompt_info=_prompt_info(root),
+            model_plugin=deepseek_plugin(
+                DeepSeekConfig(think=False),
+                api_key="offline-test-key",
+                transport=httpx.MockTransport(handle),
+            ),
+            plan=plan,
+            cost_control=ledger,
+            max_blocked_continuations=2,
+        )
+    )
+    try:
+        outcome = await session.execute("修复失败")
+        assert outcome.result.stop_reason == "stop"
+        assert outcome.exit_code == 3
+        assert outcome.decision is not None and not outcome.decision.can_deliver
+        assert requests_sent == 1
+        assert ledger.snapshot.calls == 1
+        assert ledger.snapshot.sealed_reason is None
+    finally:
+        await session.aclose()

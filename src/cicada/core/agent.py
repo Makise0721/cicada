@@ -10,7 +10,7 @@ import asyncio
 import itertools
 import json
 import time
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
 
 import jsonschema
@@ -64,6 +64,7 @@ class RunResult:
 
 
 DEFAULT_MAX_TOOL_CONCURRENCY = 8
+StopContinuation = Callable[[tuple[Message, ...], CancelToken], Awaitable[str | None]]
 
 
 class Agent:
@@ -107,6 +108,7 @@ class Agent:
         cancel: CancelToken | None = None,
         *,
         history: tuple[Message, ...] = (),
+        on_stop: StopContinuation | None = None,
     ) -> RunResult:
         if self._active:
             raise RuntimeError("agent already has an active run")
@@ -114,7 +116,7 @@ class Agent:
         seed = self._validate_history(history)
         self._active = True
         try:
-            return await self._run(prompt, cancel or CancelToken(), seed)
+            return await self._run(prompt, cancel or CancelToken(), seed, on_stop=on_stop)
         finally:
             self._active = False
 
@@ -127,7 +129,14 @@ class Agent:
         validate_history_structure(history)
         return history
 
-    async def _run(self, prompt: str, cancel: CancelToken, seed: tuple[Message, ...]) -> RunResult:
+    async def _run(
+        self,
+        prompt: str,
+        cancel: CancelToken,
+        seed: tuple[Message, ...],
+        *,
+        on_stop: StopContinuation | None = None,
+    ) -> RunResult:
         run_id = f"run-{next(self._run_ids)}"
         # 隔离调用者可变数据: 内核私有记录与调用方传入对象不共享嵌套 dict
         session = SessionState(isolate_message(message) for message in seed)
@@ -229,6 +238,27 @@ class Agent:
             if not calls:
                 if done.stop_reason == "tool_use":
                     stop_reason, error = "error", "model signalled tool_use without any tool call"
+                    break
+                if (
+                    done.stop_reason == "stop"
+                    and on_stop is not None
+                    and not cancel.cancelled
+                    and turn_index + 1 < self._max_turns
+                ):
+                    try:
+                        follow_up = await on_stop(session.messages, cancel)
+                    except asyncio.CancelledError:
+                        stop_reason = "aborted"
+                        break
+                    except Exception as exc:
+                        stop_reason, error = "error", f"stop continuation raised: {exc}"
+                        break
+                    if cancel.cancelled:
+                        stop_reason = "aborted"
+                        break
+                    if isinstance(follow_up, str) and follow_up.strip():
+                        session.append(UserMessage(text=follow_up))
+                        continue
                 break
 
             await self._execute_call_group(session, run_id, calls, cancel)
