@@ -6,7 +6,7 @@ boot/runtime/插件实现. 实际签名以第一票共享交接回执为准.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Literal, Protocol, runtime_checkable
 import unicodedata
@@ -41,6 +41,24 @@ CATALOG_FILE_TIMEOUT_S = 0.1
 CATALOG_QUERY_MAX_CHARS = 256
 
 
+def query_words(query: str) -> tuple[str, ...]:
+    """关键词切分: 空白分隔 + 大小写折叠 (选择器与列表共用的匹配输入)."""
+    return tuple(query.casefold().split())
+
+
+def searchable_fields(
+    user_name: str | None, short_title: str, session_id: str
+) -> tuple[str, ...]:
+    """可检索字段: 会话名/短标题/ID, 统一大小写折叠."""
+    return tuple(value.casefold() for value in (user_name or "", short_title, session_id))
+
+
+def matches_query(fields: Iterable[str], words: Iterable[str]) -> bool:
+    """每个词都要命中, 每个词可命中任意字段 (多词允许命中不同字段)."""
+    normalized = tuple(fields)
+    return all(any(word in field for field in normalized) for word in words)
+
+
 @dataclass(frozen=True)
 class SessionCatalogEntry:
     session_id: str
@@ -53,8 +71,7 @@ class SessionCatalogEntry:
 
     @property
     def search_fields(self) -> tuple[str, ...]:
-        return tuple(value.casefold() for value in
-                     (self.user_name or "", self.short_title, self.session_id))
+        return searchable_fields(self.user_name, self.short_title, self.session_id)
 
 
 @dataclass(frozen=True)
@@ -583,6 +600,11 @@ class SessionSummary:
     @property
     def blocked(self) -> bool:
         return self.unproven_activities > 0 or self.untrusted_receipts > 0
+
+    @property
+    def search_fields(self) -> tuple[str, ...]:
+        """与选择器目录条目同构: 同一关键词在两个入口命中同一批会话."""
+        return searchable_fields(self.user_name, self.short_title, self.session_id)
 
 
 @dataclass(frozen=True)

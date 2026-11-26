@@ -99,6 +99,8 @@ from cicada.persistence.contracts import (
     SessionPage,
     StoredIdentity,
     conflicting_launch_fields,
+    matches_query,
+    query_words,
 )
 from cicada.plugins.coding.verification import generate_verification_run_id
 from cicada.plugins.coding.verification_contracts import (
@@ -169,11 +171,18 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: max(1, limit - 1)] + "…"
 
 
-def render_session_page(page: SessionPage) -> list[str]:
-    """--list-sessions 的有界输出行 (纯函数, 单测覆盖翻页与标注)。"""
+def render_session_page(page: SessionPage, *, query: str | None = None) -> list[str]:
+    """--list-sessions 的有界输出行 (纯函数, 单测覆盖翻页与标注)。
+
+    query 只影响空态文案与翻页提示: 无关键词时输出与旧行为逐字节相同。
+    """
+    words = query_words(query or "")
     lines = [f"会话列表 共 {len(page.entries)} 条 (目录 {page.directory})"]
     if not page.entries:
-        lines.append("（本工作区暂无会话存档）")
+        lines.append(
+            f"（无匹配会话: 关键词 {' '.join(words)} 未命中任何存档）"
+            if words else "（本工作区暂无会话存档）"
+        )
         return lines
     for entry in page.entries:
         updated = (
@@ -198,6 +207,7 @@ def render_session_page(page: SessionPage) -> list[str]:
         lines.append(
             f"第 {LIST_SESSIONS_PAGE_SIZE} 条之后仍有会话, 下一页: "
             f"--list-cursor {page.next_cursor} (每页 {LIST_SESSIONS_PAGE_SIZE} 条)"
+            + (f'; 需带相同 --list-query "{query.strip()}"' if words else "")
         )
     return lines
 
@@ -220,17 +230,25 @@ def _run_list_sessions(args: argparse.Namespace) -> int:
         print("--list-sessions 不执行请求, 不接受位置 prompt", file=sys.stderr)
         return 2
     try:
-        page = _list_workspace_sessions(Path(args.workspace), args.list_cursor)
+        page = _list_workspace_sessions(
+            Path(args.workspace), args.list_cursor, args.list_query
+        )
     except ValueError as exc:
         print(f"{exc}", file=sys.stderr)
         return 2
-    for line in render_session_page(page):
+    for line in render_session_page(page, query=args.list_query):
         print(line)
     return 0
 
 
-def _list_workspace_sessions(workspace: Path, cursor: str | None) -> SessionPage:
-    """合并用户级与旧目录的只读列表；同 ID 以用户级副本为准。"""
+def _list_workspace_sessions(
+    workspace: Path, cursor: str | None, query: str | None = None
+) -> SessionPage:
+    """合并用户级与旧目录的只读列表；同 ID 以用户级副本为准。
+
+    关键词过滤在去重排序后进行 (与选择器同一规则), 游标落在过滤后的集合上;
+    空查询不过滤, 与不传关键词完全同路。
+    """
     directory = session_directory(workspace)
     if cursor is None or cursor == "":
         offset = 0
@@ -248,6 +266,9 @@ def _list_workspace_sessions(workspace: Path, cursor: str | None) -> SessionPage
     ordered = sorted(entries.values(), key=lambda row: (
         -row.updated_at if row.updated_at is not None else float("inf"), row.session_id,
     ))
+    words = query_words(query or "")
+    if words:
+        ordered = [row for row in ordered if matches_query(row.search_fields, words)]
     page = ordered[offset:offset + LIST_SESSIONS_PAGE_SIZE]
     next_cursor = str(offset + LIST_SESSIONS_PAGE_SIZE) if offset + LIST_SESSIONS_PAGE_SIZE < len(ordered) else None
     return SessionPage(str(directory), tuple(page), next_cursor)
@@ -1197,6 +1218,13 @@ v1仅适用于DeepSeek官方，输入上界1,100,000；其他实例必须使用�
     parser.add_argument(
         "--list-cursor", default=None, metavar="CURSOR",
         help="--list-sessions 的翻页游标 (上一页输出末行给出)",
+    )
+    parser.add_argument(
+        "--list-query", default=None, metavar="KEYWORD",
+        help=(
+            "--list-sessions 的关键词过滤: 按会话选择器规则匹配会话名/短标题/ID, "
+            "多个词需全部命中 (可命中不同字段); 翻页时需带相同的关键词"
+        ),
     )
     parser.add_argument(
         "prompt", nargs="?", default=None,

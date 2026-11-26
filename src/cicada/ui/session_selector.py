@@ -9,6 +9,7 @@ from prompt_toolkit.keys import Keys
 
 from cicada.persistence.contracts import (
     CATALOG_QUERY_MAX_CHARS, LIST_SESSIONS_PAGE_SIZE, SessionCatalogEntry, SessionCatalogSnapshot,
+    matches_query, query_words,
 )
 from cicada.ui.main_screen import truncate_to_width, visible_width
 from cicada.ui.rendering import sanitize_display
@@ -72,10 +73,9 @@ class SessionSelectorState:
                 self.query, self.page_index * self.limit)
 
     def _filter(self) -> None:
-        words = self.query.casefold().split()
+        words = query_words(self.query)
         self.entries = tuple(entry for entry in (self.snapshot.entries if self.snapshot else ())
-                             if all(any(word in field for field in entry.search_fields)
-                                    for word in words))
+                             if matches_query(entry.search_fields, words))
         self.page_index = self.row = self.window_offset = 0
 
     def _insert(self, text: str) -> bool:

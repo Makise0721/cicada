@@ -1278,6 +1278,80 @@ def test_render_session_page_bounded_and_paged():
     assert any("暂无会话" in line for line in empty)
 
 
+def test_render_session_page_query_empty_state_and_cursor_hint():
+    """--list-query 只影响空态文案与翻页提示: 无关键词输出与旧文案完全一致."""
+    import cicada.__main__ as m
+    from cicada.persistence.contracts import SessionPage, SessionSummary
+
+    def render(**kwargs):
+        return "\n".join(m.render_session_page(
+            SessionPage(directory="d", entries=kwargs.pop("entries", ()),
+                        next_cursor=kwargs.pop("next_cursor", None)), **kwargs))
+
+    assert render() == render(query="") == render(query="   "), "空/空白关键词不算查询"
+    assert "暂无会话存档" in render()
+    no_match = render(query="no-such-keyword-xyz")
+    assert "无匹配" in no_match and "暂无会话存档" not in no_match
+
+    entry = SessionSummary(
+        session_id="id-1", short_title="标题 1", created_at=1.0, updated_at=2.0,
+        committed_requests=1, interrupted_requests=0, occupied=False,
+        unproven_activities=0, untrusted_receipts=0,
+    )
+    assert "--list-query" not in render(entries=(entry,), next_cursor="25")
+    hint = render(entries=(entry,), next_cursor="25", query="beta TAG")
+    assert "--list-cursor 25" in hint and '--list-query "beta TAG"' in hint
+
+
+def test_list_query_filters_after_dedupe_and_pages(monkeypatch):
+    """关键词过滤落在去重排序之后: 被用户级副本覆盖的旧标题不再命中, 游标基于过滤后集合."""
+    import cicada.__main__ as m
+    from cicada.persistence.contracts import LIST_SESSIONS_PAGE_SIZE, SessionSummary
+
+    def entry(session_id, user_name, short_title, updated_at):
+        return SessionSummary(
+            session_id=session_id, short_title=short_title, created_at=1.0,
+            updated_at=updated_at, committed_requests=1, interrupted_requests=0,
+            occupied=False, unproven_activities=0, untrusted_receipts=0,
+            user_name=user_name,
+        )
+
+    def listing(current, legacy):
+        from types import SimpleNamespace
+
+        monkeypatch.setattr(m, "session_directory", lambda workspace: "current")
+        monkeypatch.setattr(m, "legacy_session_directory", lambda workspace: "legacy")
+        monkeypatch.setattr(m, "list_sessions", lambda directory, limit: SimpleNamespace(
+            entries=current if directory == "current" else legacy))
+
+    listing(
+        current=(entry("id-alpha", "AlphaUser", "Fresh Cache", 5.0),
+                 entry("id-beta", "BetaUsr", "tAgItem 1", 1.0)),
+        legacy=(entry("id-alpha", "LegacyOldName", "StaleLegacy", 9.0),
+                entry("id-legacy", None, "beta tag legacy", 2.0)),
+    )
+    ids = lambda page: [row.session_id for row in page.entries]
+    assert ids(m._list_workspace_sessions(Path("."), None, "alpha CACHE")) == ["id-alpha"]
+    assert ids(m._list_workspace_sessions(Path("."), None, "CACHE alpha")) == ["id-alpha"]
+    assert m._list_workspace_sessions(Path("."), None, "alpha CACHE").entries[0].user_name == "AlphaUser"
+    assert ids(m._list_workspace_sessions(Path("."), None, "StaleLegacy")) == []
+    assert ids(m._list_workspace_sessions(Path("."), None, "beta TAG")) == ["id-legacy", "id-beta"]
+    plain = ids(m._list_workspace_sessions(Path("."), None))
+    assert plain == ids(m._list_workspace_sessions(Path("."), None, "")) == [
+        "id-alpha", "id-legacy", "id-beta"
+    ]
+
+    listing(current=tuple(entry(f"id-{index:02d}", None, f"beta tag {index:02d}", 100.0 + index)
+                          for index in range(30)), legacy=())
+    first = m._list_workspace_sessions(Path("."), None, "beta tag")
+    assert len(first.entries) == LIST_SESSIONS_PAGE_SIZE and first.next_cursor == "25"
+    second = m._list_workspace_sessions(Path("."), first.next_cursor, "beta tag")
+    assert len(second.entries) == 5 and second.next_cursor is None
+    assert [row.session_id for row in first.entries + second.entries] == [
+        f"id-{index:02d}" for index in range(29, -1, -1)
+    ]
+
+
 # --- 05: TUI 恢复入口 (按 ID / 选择器 / view-only 退出码) --------------------------------------
 
 
@@ -1491,6 +1565,15 @@ def test_list_cursor_without_list_sessions_rejected(tmp_path):
                    "--list-cursor", "3", "任务")
     assert proc.returncode == 2
     assert "--list-cursor 只能与 --list-sessions" in proc.stderr
+
+
+def test_list_query_without_list_sessions_rejected(tmp_path):
+    """--list-query 同样只属于列表入口: 误用在 TUI/请求之前拒绝."""
+    for extra in ([], ["--tui"], ["--save-session"], ["任务"]):
+        proc = run_cli("--workspace", str(tmp_path), "--script", str(_script(tmp_path)),
+                       "--list-query", "alpha", *extra)
+        assert proc.returncode == 2, extra
+        assert "--list-query 只能与 --list-sessions" in proc.stderr, extra
 
 
 # --- 01: 预算启用条件的 CLI 叉 (D9/C-F1): API 路径实填预算, fake 默认不装 ---

@@ -70,6 +70,8 @@ def validate_session_args(args: argparse.Namespace) -> str | None:
     """先于 TUI 导入、TTY 判断和配置读取，按既有顺序返回首个输入错误。"""
     if args.list_cursor is not None:
         return "--list-cursor 只能与 --list-sessions 一起使用"
+    if args.list_query is not None:
+        return "--list-query 只能与 --list-sessions 一起使用"
     if args.save_session and args.resume is not None:
         return "--save-session 与 --resume 互斥: 保存新会话与恢复已有会话只能二选一"
     if args.resume_with_current_config and args.resume is None:
